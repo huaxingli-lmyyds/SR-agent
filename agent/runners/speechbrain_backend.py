@@ -562,6 +562,8 @@ def run_evaluation(
         params["pretrainer"].collect_files()
         params["pretrainer"].load_collected()
         params["embedding_model"].eval()
+        from .gpu_reservation import request_worker_gpu
+        request_worker_gpu()
         params["embedding_model"].to(run_opts["device"])
 
         verification_module.enrol_dict = verification_module.compute_embedding_loop(
@@ -840,6 +842,8 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
             overrides=normalized_overrides,
         )
 
+        from .gpu_reservation import request_worker_gpu
+        request_worker_gpu()
         speaker_brain = recipe.SpeakerBrain(
             modules=hparams["modules"],
             opt_class=hparams["opt_class"],

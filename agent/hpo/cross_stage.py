@@ -218,8 +218,23 @@ def opportunity(study, trials):
     remaining = (study.initial_trial_count or study.max_trials) - len(initial)
     reviews = study.scheduler_state.get("cross_stage_reviews") or []
     reviewed = {r["phase"] for r in reviews}
+    pair_reviews = [r for r in reviews if r["phase"] == "paired_promotion"]
+    # One additional completed batch may justify revisiting a deliberate abstention.
+    # Never retry failed/interrupted advice or pay again for unchanged evidence.
+    retry_keep = False
+    if len(pair_reviews) == 1:
+        previous = pair_reviews[0]
+        previous_ids = set(previous.get("observed_initial_trial_ids") or [])
+        observed_ids = {t.trial_id for t in observed}
+        retry_keep = (
+            previous.get("reason") == "keep_search"
+            and (previous.get("proposal") or {}).get("action") == "keep_search"
+            and bool(previous_ids)
+            and previous_ids <= observed_ids
+            and len(observed_ids - previous_ids) >= study.candidate_batch_size
+        )
     if (
-        "paired_promotion" not in reviewed
+        (not pair_reviews or retry_keep)
         and len(observed) >= max(3, study.min_completed_per_rung)
         and remaining > 0
     ):
@@ -234,6 +249,9 @@ def opportunity(study, trials):
                 eligible_trial_ids=[t.trial_id for t in observed],
                 destination_budget=study.budgets[1].to_dict(),
                 remaining_merit_slots=study.promotion_limits[0] - 2,
+                review_number=len(pair_reviews) + 1,
+                maximum_pair_reviews=2,
+                previous_review=pair_reviews[-1] if pair_reviews else None,
             )
     elif "region_review" not in reviewed and remaining > 0:
         outcome = pair_outcome(study, trials)
@@ -404,6 +422,9 @@ def review(service, study, proposal):
         "accepted": False,
         "created_at": now,
         "reason": "keep_search",
+        "observed_initial_trial_ids": sorted(
+            t.trial_id for t in trials if _observed(study, t, 0)
+        ),
     }
     try:
         validate_response(proposal, status["phase"])

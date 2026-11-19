@@ -151,6 +151,17 @@ def _stop_process(process: Any, grace_seconds: float = 5.0) -> None:
 def _run_isolated_stage(
     target, args: tuple, *, timeout: Optional[float], stage: str
 ) -> Dict[str, Any]:
+    from .gpu_reservation import run_with_reservation
+    return run_with_reservation(
+        lambda remaining: _run_isolated_stage_unreserved(
+            target, args, timeout=remaining, stage=stage
+        ), timeout=timeout, stage=stage, defer_release=True,
+    )
+
+
+def _run_isolated_stage_unreserved(
+    target, args: tuple, *, timeout: Optional[float], stage: str
+) -> Dict[str, Any]:
     """Share spawn, result delivery, timeout and cleanup across both stages."""
     if timeout is not None and (
         isinstance(timeout, bool)
@@ -167,9 +178,23 @@ def _run_isolated_stage(
     try:
         process.start()
         send_connection.close()
-        ready = wait_for_process_io(
-            [receive_connection, process.sentinel], timeout
-        )
+        from .gpu_reservation import service_worker_handoff
+        from time import monotonic
+        deadline = monotonic() + timeout if timeout is not None else None
+        if service_worker_handoff(deadline=deadline):
+            while True:
+                remaining = None if deadline is None else max(0, deadline-monotonic())
+                ready = wait_for_process_io(
+                    [receive_connection, process.sentinel],
+                    min(1.0, remaining) if remaining is not None else 1.0,
+                )
+                if ready or (deadline is not None and monotonic() >= deadline):
+                    break
+                service_worker_handoff(deadline=deadline)
+        else:
+            ready = wait_for_process_io(
+                [receive_connection, process.sentinel], timeout
+            )
         timed_out = not ready
         if ready:
             # Drain the pipe even when process exit and result delivery race.

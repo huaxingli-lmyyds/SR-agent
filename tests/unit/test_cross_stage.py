@@ -454,3 +454,66 @@ def test_interrupted_consultation_is_not_repeated_on_resume(setup_cross_stage):
     assert not persisted.scheduler_state.get("cross_stage_pending_review")
     assert len(persisted.scheduler_state["cross_stage_reviews"]) == 1
     assert not persisted.scheduler_state["cross_stage_reviews"][0]["accepted"]
+
+
+def test_keep_review_requires_new_completed_batch_and_is_bounded_on_resume(setup_cross_stage):
+    service, study = setup_cross_stage
+    initial_trials(service, study)
+    cross_stage.review(service, study, keep())
+    study = service.load_study(study.experiment_id)
+    assert not cross_stage.opportunity(study, service.list_trials(study.experiment_id))["eligible"]
+    second = service.suggest_trials(study, 3)
+    for t in second[:2]:
+        finish(service, study, t, 0.09)
+    assert not cross_stage.opportunity(study, service.list_trials(study.experiment_id))["eligible"]
+    finish(service, study, second[2], 0.08)
+    opportunity = cross_stage.opportunity(study, service.list_trials(study.experiment_id))
+    assert opportunity["eligible"] and opportunity["review_number"] == 2
+    assert opportunity["previous_review"]["proposal"]["action"] == "keep_search"
+    cross_stage.review(service, study, keep())
+    study = service.load_study(study.experiment_id)
+    assert not cross_stage.opportunity(study, service.list_trials(study.experiment_id))["eligible"]
+    for t in service.suggest_trials(study, 3):
+        finish(service, study, t, 0.07)
+    assert not cross_stage.opportunity(study, service.list_trials(study.experiment_id))["eligible"]
+    assert len(study.scheduler_state["cross_stage_reviews"]) == 2
+
+
+def test_second_review_can_pair_and_focus_without_extra_training(setup_cross_stage):
+    service, study = setup_cross_stage
+    calls = []
+
+    def reviewer(current, feedback):
+        phase = feedback["opportunity"]["phase"]
+        calls.append(phase)
+        if len(calls) == 1:
+            return keep()
+        if phase == "paired_promotion":
+            trials = sorted(service.list_trials(current.experiment_id), key=lambda t: t.metrics["eer"])
+            assert len(trials) == 6
+            return pair_proposal(trials)
+        return region_proposal(current, service.list_trials(current.experiment_id))
+
+    def execute(t, attempt):
+        pair = study.scheduler_state.get("cross_stage_pair") or {}
+        if t.trial_id in pair.get("child_trial_ids", []):
+            value = 0.05 if t.trial_id == pair["child_trial_ids"][0] else 0.04
+        else:
+            value = 0.1 + t.parameters["lr"]
+        return {"status": "success", "metrics": {"eer": value}}
+
+    result = HPOScheduler(service, execute, cross_stage_reviewer=reviewer).run(study)
+    assert result.study.status == "completed", result.errors
+    assert calls == ["paired_promotion", "paired_promotion", "region_review"]
+    assert [sum(t.rung == r for t in result.trials) for r in range(3)] == [9, 3, 1]
+    assert len([t for t in result.trials if t.rung == 0 and t.provenance.get("region_id")]) == 3
+
+
+def test_legacy_keep_without_evidence_snapshot_is_not_reconsulted(setup_cross_stage):
+    service, study = setup_cross_stage
+    initial_trials(service, study)
+    cross_stage.review(service, study, keep())
+    study.scheduler_state["cross_stage_reviews"][0].pop("observed_initial_trial_ids")
+    for t in service.suggest_trials(study, 3):
+        finish(service, study, t, 0.09)
+    assert not cross_stage.opportunity(study, service.list_trials(study.experiment_id))["eligible"]
