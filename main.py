@@ -34,6 +34,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-name", type=str, default="GLM-4.7")
     parser.add_argument("--temperature", type=float, default=0.2)
     parser.add_argument("--objective", type=str, default="Improve the primary model metric")
+    parser.add_argument("--prepare-audio", action="store_true", help="Prepare labelled raw audio from --data-folder into frozen training, dev, HPO validation and final-test splits.")
+    parser.add_argument("--data-preparation-json", type=_json_object, default=None, help="Preparation options: seed, fractions, sample_rate and optional labels_csv.")
+    parser.add_argument("--training-control-json", type=_json_object, default=None, help="Enable HPO epoch control with validated warmup, plateau and peer comparison rules.")
     parser.add_argument(
         "--strategy",
         choices=[
@@ -111,6 +114,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-studies", type=int, default=1)
     parser.add_argument("--max-total-training-runs", type=int, default=None)
+    parser.add_argument("--managed-execution", action="store_true", default=None)
+    parser.add_argument("--max-concurrent-trials", type=int, default=None)
+    parser.add_argument("--gpu-pool", default=None)
+    parser.add_argument("--gpus-per-trial", type=int, default=None)
+    parser.add_argument("--promotion-training", choices=["restart", "resume_if_compatible"], default=None)
+    parser.add_argument("--confirmation-enabled", action="store_true", default=None)
+    parser.add_argument("--confirmation-top-k", type=int, default=None)
+    parser.add_argument("--confirmation-seeds", type=int, default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--decision-opportunities", action="store_true", default=None,
+                        help="Consult only when a runtime action can affect remaining candidates.")
+    parser.add_argument("--checkpoint-selection", choices=["legacy", "validation_topk"], default=None)
     parser.add_argument("--max-gpu-hours", type=float, default=None,
                         help="Campaign GPU-hour ceiling, including DDP, evaluation and retries.")
     parser.add_argument("--max-wall-seconds", type=float, default=None,
@@ -304,6 +319,13 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     if args.data_folder is not None:
         context["data_folder"] = args.data_folder
         context["dataset_uri"] = args.data_folder
+    if args.prepare_audio or args.data_preparation_json is not None:
+        if args.resume_experiment_id:
+            raise SystemExit("resume uses the frozen prepared dataset; do not request new splits")
+        from agent.data_processing.preparation import PreparationOptions
+
+        options = PreparationOptions.from_dict(args.data_preparation_json)
+        context["data_processing"] = {"prepare": options.__dict__}
     if args.search_space_json is not None:
         if not isinstance(args.search_space_json, dict):
             raise SystemExit("--search-space-json must be a JSON object")
@@ -311,6 +333,14 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     if args.target_value is not None:
         context["target_value"] = args.target_value
     runtime_options: dict[str, Any] = {}
+    if args.training_control_json is not None:
+        from dataclasses import asdict
+        from agent.hpo.training_control import TrainingControlOptions
+        runtime_options["training_control"] = asdict(TrainingControlOptions.from_dict(args.training_control_json))
+    from agent.hpo.execution_options import KEYS
+    for key in ("decision_opportunities", "checkpoint_selection", *KEYS):
+        if getattr(args, key, None) is not None:
+            runtime_options[key] = getattr(args, key)
     if args.device:
         runtime_options["device"] = args.device
     if args.ddp_devices is not None:
@@ -328,7 +358,8 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     if args.training_exclusion_pairs is not None:
         runtime_options["training_exclusion_pairs"] = args.training_exclusion_pairs
     if runtime_options:
-        context["runtime_options"] = runtime_options
+        from agent.hpo.execution_options import normalize_options
+        context["runtime_options"] = normalize_options(runtime_options)
 
     if args.budgets_json is not None:
         if not isinstance(args.budgets_json, list):
@@ -393,6 +424,10 @@ def main() -> None:
 
     from agent.agents.orchestrator import CoordinatorAgent
 
+    if args.dry_run:
+        from agent.agents.hpo_preview import preview_plan
+        print(json.dumps(preview_plan(build_context(args), build_budget(args)), indent=2, ensure_ascii=False))
+        return
     pipeline = CoordinatorAgent(
         model_name=args.model_name,
         temperature=args.temperature,

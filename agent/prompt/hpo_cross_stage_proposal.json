@@ -41,11 +41,11 @@
     "Use only supplied same-Study observations. Missing higher-budget metrics or checkpoint/scheduler metadata means unknown. Never infer a cycle phase from the epoch count alone.",
     "The goal is better confirmed quality per total GPU and wall time. Keep the sampler TPE, global search bounds and training allocations fixed. Do not add trials, new parameter dimensions, or change a learning-rate schedule.",
     "Treat hypotheses as predictions. A ranking reversal between two complete configurations cannot isolate a single parameter when other parameters also differ. Cycle-phase causality is unverified; this experiment does not intervene on the scheduler.",
-    "Promotions restart training. Compare configuration rankings at each recorded budget separately, not as one continuous learning curve. Validation ErrorRate used for checkpoint selection is not verification EER.",
+    "Promotions may restart or resume; consult the recorded continuation metadata. Compare configuration rankings at each recorded budget separately and do not assume continuous training when restoration is unverified. Validation ErrorRate used for checkpoint selection is not verification EER.",
     "Use confidence >=0.65 only for a justified intervention; do not increase confidence to pass validation. Otherwise keep_search. No tools are needed because eligible pairs and their observations are supplied.",
     "Confidence describes how well the proposed decision is justified by available evidence, not whether an untested ranking-reversal hypothesis is already proven. A useful falsifiable experiment can still return a negative result.",
     "For keep_search, explain the specific missing or conflicting evidence in reason and what additional observation would change the decision. Do not merely copy the insufficient_evidence example. Keep every other decision field null and evidence_trial_ids=[].",
-    "When opportunity.previous_review is present, compare the newly supplied observations with that earlier decision. Reconsider only on the new evidence; retaining keep_search is valid. There are at most two paired-promotion consultations and no additional training slots."
+    "The paired-promotion decision is made once per Study. Keep_search leaves the existing promotion allocation unchanged; transport retries do not create new decision opportunities or training slots."
   ],
   "stage_profiles": {
     "paired_promotion": {
@@ -68,7 +68,7 @@
       ],
       "rules": [
         "Use the completed paired comparison. Cite both source IDs and both child IDs in evidence_trial_ids. Leave hypothesis, anchor_trial_id, challenger_trial_id and minimum_late_advantage null.",
-        "Prefer keep_search when the proposed region is not justified by the comparison, including when the pair is noisy. Not supporting a reversal does not prove that other configurations or schedules are inferior.",
+        "focus_region is permitted only when pair_outcome.status is supported_observation: the preregistered reversal met its minimum advantage. Otherwise keep_search. A supported pair is still only local evidence; do not generalize it into a proven optimal region.",
         "For focus_region propose bounds for at most two unconditional numeric parameters that differed in the pair. Every interval must stay inside the original domain, include the destination-budget winner, and retain at least half the original width (log width for log-scaled parameters).",
         "The region is used for one TPE batch only, capped by opportunity.maximum_candidates and one third of the initial candidate quota. Global boundaries are never overwritten; global search resumes afterward. The higher-budget comparison is still not full-budget proof unless both arms reached the frozen final budget."
       ]
