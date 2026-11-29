@@ -14,11 +14,13 @@ from agent.core.metrics import require_finite_metric
 from agent.core.experiment_service import ExperimentService
 from agent.hpo import HPOService
 from agent.runners.contracts import validate_runner_result
+from agent.runners.stages import StageExecution, stage_operation
 from agent.tasks.contracts import resolve_task_metrics, task_metric_metadata
 from agent.tools.runtime import apply_runtime_deadline, build_run_options
 from agent.hpo.protocol import (
     file_sha256,
     resolve_hpo_validation_protocol,
+    validate_training_exclusions,
 )
 from agent.utils import (
     ExperimentTracker,
@@ -53,7 +55,41 @@ def _checkpoint_path(record: dict, trial_id: Optional[str] = None) -> Optional[s
     return None
 
 
-from agent.runners.stages import StageExecution, stage_operation
+def _locked_hpo_checkpoint(tracker, record):
+    execution = record.get("execution") or {}
+    optimization = (record.get("extensions") or {}).get("optimization") or {}
+    if execution.get("heldout_checkpoint") and not optimization.get("study_id") and not optimization.get("study"):
+        # Dedicated record created by the benchmark after checking its winner receipt.
+        return execution["heldout_checkpoint"]
+    owner = execution.get("confirmation_source_experiment")
+    if not owner and record["experiment_id"].startswith("confirmation_"):
+        raise ValueError("legacy confirmation record has no owner link; evaluate using its search experiment ID")
+    if owner:
+        source = tracker.get_experiment(owner) or {}
+        optimization = (source.get("extensions") or {}).get("optimization") or {}
+        if not optimization.get("campaign"):
+            raise ValueError("confirmation has no locked Campaign")
+    campaign = optimization.get("campaign") or {}
+    if campaign and campaign.get("status") != "completed":
+        raise ValueError("held-out evaluation requires a completed Campaign")
+    confirmation = (campaign.get("control_state") or {}).get("confirmation") or {}
+    winner = confirmation.get("confirmed_best") or {}
+    if confirmation and (confirmation.get("status") != "completed" or not winner):
+        raise ValueError("held-out evaluation requires a completed final confirmation")
+    eid = winner.get("experiment_id") or campaign.get("best_experiment_id") or record["experiment_id"]
+    service = HPOService(tracker)
+    try:
+        study = service.load_study(eid)
+    except FileNotFoundError as exc:
+        raise ValueError("held-out evaluation requires a locked Study or benchmark winner") from exc
+    trial_id = winner.get("trial_id") or study.best_trial_id
+    if study.status != "completed" or not trial_id:
+        raise ValueError("held-out evaluation requires a completed Study with a locked winner")
+    checkpoint = service.load_trial(eid, trial_id).cost.get("evaluated_checkpoint")
+    if not checkpoint:
+        raise ValueError("winner has no checkpoint bound to its validation score")
+    return checkpoint
+
 
 @tool
 @stage_operation
@@ -99,6 +135,15 @@ def RunEvaluation(
                 experiment_id=experiment_id,
             ).to_json()
 
+        speaker_hpo = (record.get("experiment_type") == "hpo"
+                       and (record.get("task") or {}).get("type", "speaker_verification") == "speaker_verification")
+        heldout_hpo = (speaker_hpo and not trial_id
+                       and str(evaluation_split or "test").lower() == "test")
+        if heldout_hpo:
+            checkpoint = _locked_hpo_checkpoint(tracker, record)
+            if model_path and resolve_optional_project_path(model_path) != resolve_optional_project_path(checkpoint):
+                raise ValueError("held-out model_path differs from the locked checkpoint")
+            model_path = checkpoint
         model_path = model_path or _checkpoint_path(record, trial_id)
         resolved_model = resolve_optional_project_path(model_path)
         model_path = str(resolved_model) if resolved_model is not None else None
@@ -157,7 +202,7 @@ def RunEvaluation(
             metric_mode = task.get("metric_mode") or task_adapter.metric_mode
 
         pairs_path = None
-        if record.get("experiment_type") == "hpo" and trial_id:
+        if record.get("experiment_type") == "hpo" and (trial_id or (speaker_hpo and split == "validation")):
             protocol_runtime = resolve_hpo_validation_protocol(
                 {
                     "verification_config": verification_config,
@@ -181,29 +226,13 @@ def RunEvaluation(
             if resolved_pairs is None or not resolved_pairs.is_file():
                 raise ValueError(f"verification_pairs file not found: {verification_pairs}")
             pairs_path = str(resolved_pairs)
-            optimization = (record.get("extensions") or {}).get("optimization") or {}
-            recorded_study_id = optimization.get("study_id") or (
-                optimization.get("study") or {}
-            ).get("study_id")
-            if recorded_study_id:
-                locked_study = HPOService(tracker).load_study(experiment_id)
-                if (
-                    locked_study.status != "completed"
-                    or not locked_study.best_trial_id
-                ):
-                    raise ValueError(
-                        "held-out test evaluation is allowed only after the HPO Study "
-                        "has completed and locked a best Trial"
-                    )
-                locked_checkpoint = _checkpoint_path(
-                    record, str(locked_study.best_trial_id)
-                )
-                if locked_checkpoint is not None and (
-                    resolve_optional_project_path(locked_checkpoint) != resolved_model
-                ):
-                    raise ValueError(
-                        "held-out test model_path is not the locked best Trial checkpoint"
-                    )
+            if heldout_hpo:
+                validation = Path(execution["validation_pairs_path"])
+                exclusions = Path(execution["training_exclusion_pairs_path"])
+                if (file_sha256(validation) != execution.get("validation_pairs_sha256")
+                        or file_sha256(exclusions) != execution.get("training_exclusion_pairs_sha256")):
+                    raise ValueError("held-out evaluation requires the frozen validation and exclusion protocols")
+                validate_training_exclusions(validation, exclusions, heldout_pairs=resolved_pairs)
         else:
             config_candidate = (
                 verification_config
@@ -228,6 +257,11 @@ def RunEvaluation(
             device=device, precision=precision, eval_precision=eval_precision,
         )
         overrides = {"output_folder": str(output_folder)}
+        if runner_name == "speechbrain" and execution.get("training_exclusion_pairs_path"):
+            overrides["_cohort_exclusions"] = execution["training_exclusion_pairs_path"]
+            prepared = (execution.get("training_runtime_options") or {}).get("prepared_data")
+            if prepared:
+                overrides["_prepared_data"] = prepared
         if pairs_path:
             overrides["verification_file"] = pairs_path
         if run_opts:
@@ -299,6 +333,13 @@ def RunEvaluation(
             "verification_pairs": pairs_path,
         }
         if defer_commit:
+            return result.to_json()
+        if heldout_hpo:
+            status = {"status": result.status, "error": result.error} if execution.get("heldout_checkpoint") else {}
+            tracker.update_hpo_experiment(
+                experiment_id, metrics=result.metrics,
+                extensions={"heldout_evaluation": result.to_dict()}, **status,
+            )
             return result.to_json()
         ExperimentService(tracker).record_result(
             experiment_id,

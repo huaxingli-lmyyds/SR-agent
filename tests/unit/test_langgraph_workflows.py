@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("langgraph")
 
-from agent.agents.communication import AgentTaskRequest, MessageService
+from agent.agents.communication import AgentTaskRequest, AgentTaskResult, MessageService
 from agent.agents.coordination import AgentRegistration, AgentRegistry, CompletionPolicy, TaskDispatcher
 from agent.agents.orchestration_workflow import OrchestrationWorkflow
 from agent.data_processing.workflow import DataProcessingWorkflow
@@ -128,7 +128,7 @@ def test_orchestration_advisor_cannot_change_decision_policy_order() -> None:
         dispatcher,
         CompletionPolicy(["data_processing_agent", "hpo_agent"]),
         lambda context, budget: AgentTaskRequest(action="", objective="test", context=context, budget=budget),
-        advisor=lambda agents, context: {"suggested_order": ["hpo_agent", "data_processing_agent"]},
+        advisor=lambda *_: pytest.fail("no legal alternative to preparing data before HPO"),
     )
 
     state = workflow.run({}, {})
@@ -137,7 +137,32 @@ def test_orchestration_advisor_cannot_change_decision_policy_order() -> None:
         "data_processing_agent",
         "hpo_agent",
     ]
-    assert state["advice"]["suggested_order"][0] == "hpo_agent"
+    assert state["advice"]["status"] == "no_scheduling_choice"
+
+
+def test_data_work_consumes_orchestration_deadline_before_hpo_dispatch(monkeypatch):
+    from types import SimpleNamespace
+    from agent.core import deadlines
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "time", SimpleNamespace(time=lambda: clock[0]))
+    registry = AgentRegistry()
+    class SlowData:
+        def execute_task(self, request):
+            clock[0] += 4
+            return AgentTaskResult(status="success", request_id=request.request_id,
+                                   artifacts=[{"type": "data_version"}])
+    registry.register(AgentRegistration("data_processing_agent", ("prepare",), SlowData))
+    registry.register(AgentRegistration("hpo_agent", ("search",), lambda: pytest.fail("expired search was dispatched"),
+                                        requires=("data_processing_agent",)))
+    workflow = OrchestrationWorkflow(registry, TaskDispatcher(registry, MessageService("deadline")),
+        CompletionPolicy(), lambda c, b: AgentTaskRequest("", "test budget", context=c, budget=b))
+    state = workflow.run({}, {"max_wall_seconds": 3})
+    data, search = state["records"]
+    assert "max_wall_seconds_reached" in data.result["error"]
+    assert data.result["artifacts"] == [{"type": "data_version"}]
+    assert search.result["summary"]["dispatch_status"] == "blocked"
+    assert not state["completion"]["complete"]
+    assert deadlines.wall_deadline.get() is None
 
 
 def test_orchestration_resume_dispatches_only_hpo_agent() -> None:

@@ -211,6 +211,40 @@ def test_real_session_preparation_rebuilds_after_exclusion_protocol_changes(tmp_
     assert {row["spk_id"] for row in train + dev} == {"id10001", "id10003"}
 
 
+def test_hpo_cohort_excludes_final_speakers_and_fast_evaluation_skips_training_scan(tmp_path, monkeypatch):
+    np = pytest.importorskip("numpy")
+    sf = pytest.importorskip("soundfile")
+    from agent.runners import speechbrain_backend as backend
+    recipe = backend._PREPARE_MODULE
+    assert recipe is not None, backend._PREPARE_ERROR
+    data = tmp_path / "audio"
+    for speaker in ("train", "val", "final"):
+        directory = data / "wav" / speaker / "s"
+        directory.mkdir(parents=True)
+        sf.write(directory / "a.wav", np.full(48000, 0.1), 16000)
+    validation = tmp_path / "validation.txt"
+    validation.write_text("1 val/s/a.wav val/s/a.wav\n")
+    exclusions = tmp_path / "merged.txt"
+    exclusions.write_text("0 val\\s\\a.wav final\\s\\a.wav\n", encoding="utf-8-sig")
+    save = tmp_path / "evaluation"
+    params = {"save_folder": str(save), "data_folder": str(data),
+              "train_data": str(save / "train.csv"), "verification_file": str(validation),
+              "split_ratio": [100, 0], "prep_cache_root": str(tmp_path / "cache")}
+    backend._bind_evaluation_cohort(params, str(exclusions), None)
+    with open(params["train_data"], newline="", encoding="utf-8") as stream:
+        assert {row["spk_id"] for row in csv.DictReader(stream)} == {"train"}
+    custom = tmp_path / "cohort.csv"
+    custom.write_text("spk_id\nfinal\n")
+    with pytest.raises(ValueError, match="excluded speaker"):
+        backend._bind_evaluation_cohort({**params, "train_data": str(custom)}, str(exclusions), None)
+    monkeypatch.setattr(recipe, "_get_utt_split_lists", lambda *_: pytest.fail("test-only preparation scanned training data"))
+    recipe.prepare_voxceleb(str(data), str(save), str(validation), splits=["test"])
+    for name in ("test.csv", "enrol.csv"):
+        with (save / name).open(newline="") as stream:
+            assert {row["spk_id"] for row in csv.DictReader(stream)} == {"val"}
+    assert not (save / "train.csv").exists()
+
+
 def test_xvector_default_declares_the_executed_scoring_protocol():
     from agent.models import get_model_adapter
     from agent.runners.speechbrain_validation import (

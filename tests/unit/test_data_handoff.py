@@ -77,6 +77,23 @@ def test_handoff_builder_keeps_stable_public_fields() -> None:
     assert handoff["quality_status"] == "warn"
     assert handoff["warnings"] == ["duration_out_of_range"]
 
+
+def test_stale_context_cannot_override_published_dataset_or_quality_gate(tmp_path):
+    stale = {"consumer_uri": str(tmp_path), "dataset_version": "v1", "training_allowed": True}
+    context = _context({**stale, "dataset_version": "v2", "training_allowed": False})
+    context["data_handoff"] = stale
+    with pytest.raises(ValueError, match="quality gate blocked"):
+        resolve_data_handoff(context, tmp_path)
+    context["previous_results"]["data_processing_agent"]["summary"]["data_handoff"]["training_allowed"] = True
+    with pytest.raises(ValueError, match="conflicts with published dataset_version"):
+        resolve_data_handoff(context, tmp_path)
+
+
+def test_context_data_folder_is_used_without_upstream_result(tmp_path):
+    actual = tmp_path / "selected"
+    result = resolve_data_handoff({"data_folder": str(actual)}, tmp_path / "default")
+    assert result["consumer_uri"] == str(actual)
+
 def test_non_consumable_processing_output_cannot_silently_fall_back(
     tmp_path: Path,
 ) -> None:

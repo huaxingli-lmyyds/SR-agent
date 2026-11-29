@@ -27,26 +27,31 @@ def dataset_speaker_ids(data_folder: str | Path) -> set[str]:
     return speakers
 
 
-def excluded_speaker_ids(pairs_file: str | Path) -> set[str]:
+def excluded_speaker_ids(pairs_file: str | Path, *, check_labels: bool = False) -> set[str]:
     """Return all speakers referenced by a verification/exclusion protocol."""
     path = Path(pairs_file).expanduser().resolve()
     if not path.is_file():
         raise ValueError(f"training exclusion pairs file not found: {path}")
     speakers: set[str] = set()
-    for line_number, line in enumerate(
-        path.read_text(encoding="utf-8-sig").splitlines(), start=1
-    ):
-        pair = parse_verification_pair(
-            line,
-            source=str(path),
-            line_number=line_number,
-        )
-        if pair is None:
-            continue
-        _, left, right = pair
-        speakers.update((left.split("/", 1)[0], right.split("/", 1)[0]))
+    labels: set[int] = set()
+    with path.open(encoding="utf-8-sig") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            pair = parse_verification_pair(line, source=str(path), line_number=line_number)
+            if pair is None:
+                continue
+            for utterance in pair[1:]:
+                if "/" not in utterance:
+                    raise ValueError(f"missing speaker in utterance at {path}:{line_number}: {utterance!r}")
+                speakers.add(utterance.split("/", 1)[0])
+            if check_labels:
+                label, left, right = pair
+                if label != int(left.split("/", 1)[0] == right.split("/", 1)[0]):
+                    raise ValueError(f"verification label conflicts with speaker identities at {path}:{line_number}")
+                labels.add(label)
     if not speakers:
         raise ValueError(f"training exclusion pairs contain no speakers: {path}")
+    if check_labels and labels != {0, 1}:
+        raise ValueError(f"scored verification protocol requires both positive and negative pairs: {path}")
     return speakers
 
 

@@ -205,3 +205,15 @@ def test_preparation_cache_is_scoped_and_fingerprinted(tmp_path, monkeypatch):
     )
     with pytest.raises(RuntimeError, match="isolated data preparation failed"):
         backend._prepare_cached_data("train", cfg, ["train", "dev"], 3.0)
+
+
+def test_reused_output_consumes_the_current_cache_even_if_filenames_match(tmp_path):
+    from agent.runners.speechbrain_backend import _link_from_cache
+    output = tmp_path / "output"
+    for protocol in ("validation", "heldout"):
+        cache = tmp_path / protocol
+        cache.mkdir()
+        (cache / "test.csv").write_text(protocol)
+        _link_from_cache(cache, output, ["test.csv"])
+        assert (output / "test.csv").read_text() == protocol
+    assert (tmp_path / "validation" / "test.csv").read_text() == "validation"

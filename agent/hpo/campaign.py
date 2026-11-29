@@ -22,6 +22,7 @@ def study_confirmation_signature(study: HPOStudy) -> Dict[str, Any]:
             "data_fraction": final_budget[1],
             "max_duration_seconds": final_budget[2],
         },
+        **({"cohort_protocol": context["cohort_protocol"]} if "cohort_protocol" in context else {}),
         "metric_protocol": context.get("metric_protocol"),
         "metric_units": context.get("metric_units"),
         "dataset": context.get("dataset"),
@@ -96,8 +97,7 @@ class CampaignPolicy:
             return self._stop(campaign, "target_reached")
         if len(campaign.study_summaries) >= campaign.max_studies:
             return self._stop(campaign, "max_studies_reached")
-        total_runs = sum(item["training_runs"] for item in campaign.study_summaries)
-        if campaign.max_total_training_runs is not None and total_runs >= campaign.max_total_training_runs:
+        if self.remaining_runs(campaign) == 0:
             return self._stop(campaign, "max_total_training_runs_reached")
         recent = campaign.study_summaries[-campaign.patience:]
         if len(recent) >= campaign.patience and not any(item["improved"] for item in recent):

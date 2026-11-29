@@ -11,6 +11,15 @@ from .campaign import CampaignPolicy
 from .records import search_space_from_dict
 
 
+def acknowledge_launch(decision, experiment_id, plan):
+    if decision.get("applied_experiment_id") not in {None, experiment_id}:
+        raise ValueError("Campaign decision was already applied to a different Study")
+    decision.update(applied=True, applied_experiment_id=experiment_id, actual_plan={
+        key: plan[key] for key in ("sampler", "pruner", "search_space", "budgets",
+                                   "max_training_runs", "initial_trial_count", "promotion_limits")
+    })
+
+
 def options(service, study, campaign):
     state = campaign.control_state
     remaining = CampaignPolicy.remaining_runs(campaign)
@@ -153,20 +162,33 @@ def options(service, study, campaign):
 
 def context(service, study, campaign, plans, resource_budget):
     trials = service.list_trials(study.experiment_id)
+    costs_by_rung = {}
+    final_restarts = []
+    for trial in trials:
+        if (trial.status not in {"completed", "promoted"} or not 0 <= trial.rung < len(study.budgets)
+                or trial.budget.to_dict() != study.budgets[trial.rung].to_dict()):
+            continue
+        sample = cross_stage.observed_cost([trial])
+        if sample["cost_may_be_incomplete"]:
+            continue
+        costs_by_rung.setdefault(trial.rung, []).append(sample)
+        if trial.rung == len(study.budgets) - 1 and not (trial.cost.get("continuation") or {}).get("enabled"):
+            final_restarts.append(sample)
+    confirmation = campaign.control_state.get("confirmation") or {}
+    pending = max(0, confirmation.get("reserved_runs", 0) - confirmation.get("training_runs", 0))
+    reserve = {"runs": pending, "complete": not pending or bool(final_restarts),
+               "gpu_hours": None, "stage_seconds": None}
+    if reserve["complete"]:
+        reserve["gpu_hours"] = pending * max((s["gpu_hours"] for s in final_restarts), default=0)
+        reserve["stage_seconds"] = pending * max(
+            (s["training_seconds"] + s["evaluation_seconds"] for s in final_restarts), default=0)
     for plan in plans.values():
         estimates = {"gpu_hours": 0.0, "stage_seconds": 0.0}
         complete = True
         for rung, count in enumerate(
             [plan["initial_trial_count"], *plan["promotion_limits"]]
         ):
-            samples = [
-                cross_stage.observed_cost([t])
-                for t in trials
-                if t.rung == rung
-                and t.budget.to_dict() == study.budgets[rung].to_dict()
-                and t.status in {"completed", "promoted"}
-            ]
-            samples = [s for s in samples if not s["cost_may_be_incomplete"]]
+            samples = costs_by_rung.get(rung, [])
             if not samples:
                 complete = False
                 continue
@@ -192,11 +214,12 @@ def context(service, study, campaign, plans, resource_budget):
             if (
                 estimate["complete"]
                 and is_finite_metric(remaining)
-                and estimate[cost_key] > remaining
+                and estimate[cost_key] + (reserve[cost_key] or 0) > remaining
             ):
                 screened[name] = {
                     "reason": "estimated_complete_bracket_exceeds_remaining_budget",
                     "estimated_cost": estimate,
+                    "confirmation_reserve": reserve,
                 }
                 del plans[name]
                 break
@@ -209,6 +232,7 @@ def context(service, study, campaign, plans, resource_budget):
         "resource_budget": resource_budget or {},
         "plans": plans,
         "budget_screened_plans": screened,
+        "estimated_confirmation_reserve": reserve,
         "stop_allowed": len(summaries) >= 2 and not summaries[-1]["improved"],
         "studies": [
             {

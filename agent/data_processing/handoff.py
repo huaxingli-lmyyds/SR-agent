@@ -43,20 +43,19 @@ def resolve_data_handoff(
         raise ValueError("data processing agent did not complete successfully")
 
     summary = (data_result or {}).get("summary") or {}
-    handoff = explicit_handoff or summary.get("data_handoff") or {}
     version = summary.get("dataset_version") or {}
-    if data_result is not None and not handoff and not version:
+    published = summary.get("data_handoff")
+    if not published and version:
+        published = build_data_handoff(
+            version, ((data_result or {}).get("experiment_ids") or {}).get("data_processing")
+        )
+    if data_result is not None and not published:
         raise ValueError(
             "data processing result does not provide a dataset handoff"
         )
 
-    if handoff or version:
-        handoff = handoff or build_data_handoff(
-            version,
-            ((data_result or {}).get("experiment_ids") or {}).get(
-                "data_processing"
-            ),
-        )
+    handoff = published or explicit_handoff
+    if handoff:
         if (
             handoff.get("training_allowed") is False
             or handoff.get("quality_status") == "block"
@@ -74,6 +73,10 @@ def resolve_data_handoff(
                 "data processing output is not ready for downstream consumption: "
                 f"{handoff.get('consumption_reason') or status}"
             )
+        if published and explicit_handoff:
+            for key in ("dataset_id", "dataset_version", "consumer_uri", "prepared_data", "data_processing_experiment_id"):
+                if key in explicit_handoff and explicit_handoff[key] != published.get(key):
+                    raise ValueError(f"explicit data_handoff conflicts with published {key}")
         consumer_uri = handoff.get("consumer_uri")
         if not consumer_uri:
             raise ValueError(
@@ -108,10 +111,12 @@ def resolve_data_handoff(
             **({"prepared_data": handoff["prepared_data"]} if handoff.get("prepared_data") else {}),
         }
 
+    requested = context.get("data_folder") or context.get("dataset_uri")
+    selected = requested or config_data_folder
     return {
-        "source": "config",
+        "source": "context" if requested else "config",
         "dataset_id": None,
-        "consumer_uri": str(resolve_data_path(config_data_folder)),
+        "consumer_uri": str(selected) if is_remote_path(selected) else str(resolve_data_path(selected)),
         "consumption_status": "source_unchanged",
         "dataset_version": None,
         "data_processing_experiment_id": None,

@@ -430,6 +430,8 @@ def test_benchmark_resource_limits_reach_real_training_and_evaluation(
     cfg.update({"max_gpu_hours": 4 / 3600} if resource == "gpu" else {"max_wall_seconds": 2})
     benchmark.write_json(env.config, cfg)
     now = [time() + 100]
+    # The outer request and the nested Campaign ledger use the same absolute clock.
+    monkeypatch.setattr("agent.core.deadlines.time", SimpleNamespace(time=lambda: now[0]))
     monkeypatch.setattr(module, "CampaignResourceBudget", lambda *a, **k: CampaignResourceBudget(*a, clock=lambda: now[0], **k))
     original_training = env.runner.run_training
     original_evaluation = env.runner.run_evaluation

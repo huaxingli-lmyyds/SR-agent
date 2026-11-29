@@ -290,15 +290,14 @@ def test_final_review_is_deferred_when_current_grid_is_exhausted(study_factory):
     assert final_review["affected_trial_ids"] == []
 
 
-def test_coordinator_resume_reads_snapshot_before_mutable_source(study_factory, monkeypatch):
+def test_coordinator_resume_reads_snapshot_before_mutable_source(study_factory, monkeypatch, tmp_path):
     pytest.importorskip("langgraph")
     import agent.agents.orchestrator as orchestrator
 
     service, study = study_factory()
     snapshot = service.tracker.get_config_snapshot(study.experiment_id)
-    coordinator = object.__new__(orchestrator.CoordinatorAgent)
-    coordinator.config_path = "missing-original-config.yaml"
-    coordinator.hpo_experiments_dir = service.tracker.experiments_dir
+    coordinator = orchestrator.CoordinatorAgent(config_path="missing-original-config.yaml",
+        output_dir=str(tmp_path / "coordinator"), hpo_experiments_dir=str(service.tracker.experiments_dir))
 
     def capture_tracker(directory):
         assert directory == service.tracker.experiments_dir

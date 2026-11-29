@@ -7,19 +7,11 @@ import math
 import os
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 
-class ResourceBudgetExhausted(RuntimeError):
-    """A hard Campaign resource ceiling prevents further work."""
-
-
-def positive_limit(value: Any, name: str) -> Optional[float]:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be a finite positive number")
-    return float(value)
+from agent.core.deadlines import ResourceBudgetExhausted, positive_limit, wall_deadline
+from agent.utils.atomic_json import write_json_atomic
 
 
 class CampaignResourceBudget:
@@ -60,6 +52,9 @@ class CampaignResourceBudget:
                     if value is not None and value != self.data["limits"].get(key):
                         raise ValueError(f"cannot change persisted resource limit on resume: {key}")
                 self.data.setdefault("active_stages", {})
+                for call in self.data.get("advisor_attempts", []):
+                    if call["status"] == "started":
+                        call["status"] = "interrupted"
                 active = self.data.get("active_stage")
                 if active and not self.data["active_stages"]:
                     self.data["active_stages"]["legacy"] = active
@@ -86,9 +81,13 @@ class CampaignResourceBudget:
                 now = self.clock()
                 self.data = {"schema_version": 2, "limits": requested,
                              "started_at": now, "gpu_seconds": 0.0,
-                             "stages": [], "active_stage": None, "active_stages": {},
+                             "stages": [], "active_stage": None, "active_stages": {}, "advisor_attempts": [],
                              "deadline_epoch": now + requested["max_wall_seconds"]
                              if requested["max_wall_seconds"] is not None else None}
+                parent_deadline = wall_deadline.get()
+                if parent_deadline is not None:
+                    own = self.data["deadline_epoch"]
+                    self.data["deadline_epoch"] = min(parent_deadline, own) if own is not None else parent_deadline
             self._save()
         except BaseException:
             self.close()
@@ -106,9 +105,7 @@ class CampaignResourceBudget:
             self._lock.close()
 
     def _save(self) -> None:
-        temporary = self.path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(self.data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-        temporary.replace(self.path)
+        write_json_atomic(self.path, self.data, allow_nan=False)
 
     def snapshot(self) -> dict:
         elapsed = max(0.0, self.clock() - self.data["started_at"])
@@ -117,6 +114,9 @@ class CampaignResourceBudget:
             gpu += max(0.0, self.clock() - active["started_at"]) * active["gpu_count"]
         ceiling = self.data["limits"]["max_gpu_hours"]
         deadline = self.data["deadline_epoch"]
+        outer = wall_deadline.get()
+        if outer is not None:
+            deadline = min(deadline, outer) if deadline is not None else outer
         remaining_gpu = max(0.0, ceiling * 3600 - gpu) if ceiling is not None else None
         remaining_wall = max(0.0, deadline - self.clock()) if deadline is not None else None
         reason = ("max_wall_seconds_reached" if remaining_wall == 0 else
@@ -133,6 +133,24 @@ class CampaignResourceBudget:
         if snapshot["stop_reason"]:
             raise ResourceBudgetExhausted(f"resource_budget_exhausted: {snapshot['stop_reason']}")
         return snapshot
+
+    def start_advisor_attempt(self, model, *, component=None):
+        self.check()
+        if "advisor_attempts" not in self.data:
+            self.data["advisor_history_incomplete"] = True
+        calls = self.data.setdefault("advisor_attempts", [])
+        calls.append({"model": model, "component": component, "started_at": self.clock(), "status": "started"})
+        self._save()
+        return len(calls) - 1
+
+    def finish_advisor_attempt(self, index, status, usage=None):
+        call = self.data["advisor_attempts"][index]
+        if call["status"] == "started":
+            usage = usage if isinstance(usage, dict) else {}
+            tokens = {key: usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")
+                      if type(usage.get(key)) is int and usage[key] >= 0}
+            call.update(status=status, seconds=max(0.0, self.clock() - call["started_at"]), usage=tokens or None)
+            self._save()
 
     def start_stage(self, *, experiment_id: str, trial_id: str, attempt: int,
                     stage: str, gpu_count: int, max_seconds: Optional[float] = None,

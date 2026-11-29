@@ -3,13 +3,17 @@
 提供实验记录管理、状态跟踪、结果比较等功能
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Union, Dict, List, Optional, Any
 from datetime import datetime
+import errno
 import json
 import shutil
 from uuid import uuid4
+
+from filelock import FileLock
 
 # 导入路径工具
 from .path_tool import (
@@ -20,21 +24,7 @@ from .path_tool import (
     resolve_config_value_path,
 )
 from .experiment_versioning import sync_experiment_catalog
-
-
-def _write_json_atomic(path: Path, value: Dict[str, Any]) -> None:
-    """Replace a JSON record only after its complete content reaches disk."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(value, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        temporary.replace(path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+from agent.utils.atomic_json import write_json_atomic as _write_json_atomic
 
 
 @dataclass
@@ -154,56 +144,50 @@ class ExperimentTracker:
 
         # 生成实验 ID（使用计数器避免同一秒内的冲突）
         experiments_dir = self._record_dir(experiment_type)
-        if requested_id is not None:
-            if not requested_id or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in requested_id):
-                raise ValueError("invalid requested experiment ID")
-            experiment_id = requested_id
-            existing = self.get_experiment(experiment_id)
-            if existing is not None:
-                if str(existing.get("task", {}).get("dataset")) != data_folder:
-                    raise ValueError("requested experiment ID is already bound to another dataset")
-                return experiment_id
-        else:
-            base_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-            while True:
-                experiment_id = f"{base_id}_{self._counter}"
-                self._counter += 1
-                if not (experiments_dir / experiment_id).exists():
-                    break
+        with self._write_lock(experiments_dir):
+            if requested_id is not None:
+                if not requested_id or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in requested_id):
+                    raise ValueError("invalid requested experiment ID")
+                experiment_id = requested_id
+                existing = self._read_record(experiments_dir, experiment_id)
+                if existing is not None:
+                    if existing.get("experiment_type") != experiment_type or str(existing.get("task", {}).get("dataset")) != data_folder:
+                        raise ValueError("requested experiment ID is already bound to another dataset")
+                    return experiment_id
+            else:
+                base_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+                while True:
+                    experiment_id = f"{base_id}_{self._counter}"
+                    self._counter += 1
+                    if not (experiments_dir / experiment_id).exists():
+                        break
 
-        # 创建实验目录
-        exp_dir = ensure_dir(experiments_dir / experiment_id)
-        
-        # 备份配置文件
-        config_backup = exp_dir / "config.yaml"
-        shutil.copy2(config_path, config_backup)
-        
-        # 创建实验记录
-        experiment_record = self._build_record(
-            experiment_type=experiment_type,
-            experiment_id=experiment_id,
-            config_path=config_path,
-            data_folder=data_folder,
-            output_folder=output_folder,
-            description=description,
-            config_backup_path=str(config_backup),
-            extra_fields=extra_fields,
-            stage=stage,
-            actor=actor,
-            task=task,
-            model=model,
-            execution=execution,
-        )
-        
-        # 保存实验记录
-        record_path = exp_dir / "experiment_record.json"
-        _write_json_atomic(record_path, experiment_record)
-        sync_experiment_catalog(experiments_dir, exp_dir, experiment_record)
-        
-        # 更新历史记录
-        self._update_history(experiment_record)
-        
-        return experiment_id
+            # 创建实验目录
+            exp_dir = ensure_dir(experiments_dir / experiment_id)
+
+            # 备份配置文件
+            config_backup = exp_dir / "config.yaml"
+            shutil.copy2(config_path, config_backup)
+
+            # 创建实验记录
+            experiment_record = self._build_record(
+                experiment_type=experiment_type,
+                experiment_id=experiment_id,
+                config_path=config_path,
+                data_folder=data_folder,
+                output_folder=output_folder,
+                description=description,
+                config_backup_path=str(config_backup),
+                extra_fields=extra_fields,
+                stage=stage,
+                actor=actor,
+                task=task,
+                model=model,
+                execution=execution,
+            )
+
+            self._commit_record(experiments_dir, experiment_id, experiment_record)
+            return experiment_id
 
     def create_hpo_experiment(self, config_path: str, data_folder: str,
                               output_folder: Optional[str] = None,
@@ -282,72 +266,67 @@ class ExperimentTracker:
         Returns:
             是否更新成功
         """
-        # 读取实验记录
-        record, record_dir = self._load_record(experiment_id, experiment_type=experiment_type)
-        if record is None:
-            return False
-        
-        # 更新字段
-        now = datetime.now().isoformat()
-        record["updated_at"] = now
-        if status is not None:
-            record["status"] = status
-            if status == "running" and not record.get("started_at"):
-                record["started_at"] = now
-            if status in {"success", "failed", "cancelled"}:
-                record["completed_at"] = now
-        if error is not None:
-            record["error"] = error
-        elif status in {"running", "success"}:
-            record["error"] = None
-        if duration is not None:
-            record["duration_seconds"] = duration
-        extensions = dict(extensions or {})
-        if stage is not None:
-            record["stage"] = stage
-        for key, value in (
-            ("actor", actor),
-            ("task", task),
-            ("model", model),
-            ("execution", execution),
-            ("parameters", parameters),
-        ):
-            if value:
-                current = dict(record.get(key) or {})
-                current.update(value)
-                record[key] = current
-        if extensions:
-            record["extensions"] = self._deep_merge(
-                dict(record.get("extensions") or {}),
-                extensions,
-            )
-        if metrics:
-            current_metrics = dict(record.get("metrics") or {})
-            for split, values in metrics.items():
-                current_split = dict(current_metrics.get(split) or {})
-                current_split.update(values)
-                current_metrics[split] = current_split
-            record["metrics"] = current_metrics
-        if artifacts:
-            existing = list(record.get("artifacts") or [])
-            by_key = {(item.get("type"), item.get("name"), item.get("path")): item for item in existing}
-            for item in artifacts:
-                by_key[(item.get("type"), item.get("name"), item.get("path"))] = item
-            record["artifacts"] = list(by_key.values())
-        if linked_experiments is not None:
-            record["linked_experiments"] = linked_experiments
-        if agent_messages is not None:
-            record["agent_messages"] = agent_messages
-        
-        # 保存更新后的记录
-        record_path = record_dir / experiment_id / "experiment_record.json"
-        _write_json_atomic(record_path, record)
-        sync_experiment_catalog(record_dir, record_dir / experiment_id, record)
-        
-        # 更新历史记录
-        self._update_history(record)
-        
-        return True
+        record_dir = self._record_dir(experiment_type) if experiment_type else self._load_record(experiment_id)[1]
+        with self._write_lock(record_dir):
+            # 读取实验记录
+            record = self._read_record(record_dir, experiment_id)
+            if record is None:
+                return False
+
+            # 更新字段
+            now = datetime.now().isoformat()
+            record["updated_at"] = now
+            if status is not None:
+                record["status"] = status
+                if status == "running" and not record.get("started_at"):
+                    record["started_at"] = now
+                if status in {"success", "failed", "cancelled"}:
+                    record["completed_at"] = now
+            if error is not None:
+                record["error"] = error
+            elif status in {"running", "success"}:
+                record["error"] = None
+            if duration is not None:
+                record["duration_seconds"] = duration
+            extensions = dict(extensions or {})
+            if stage is not None:
+                record["stage"] = stage
+            for key, value in (
+                ("actor", actor),
+                ("task", task),
+                ("model", model),
+                ("execution", execution),
+                ("parameters", parameters),
+            ):
+                if value:
+                    current = dict(record.get(key) or {})
+                    current.update(value)
+                    record[key] = current
+            if extensions:
+                record["extensions"] = self._deep_merge(
+                    dict(record.get("extensions") or {}),
+                    extensions,
+                )
+            if metrics:
+                current_metrics = dict(record.get("metrics") or {})
+                for split, values in metrics.items():
+                    current_split = dict(current_metrics.get(split) or {})
+                    current_split.update(values)
+                    current_metrics[split] = current_split
+                record["metrics"] = current_metrics
+            if artifacts:
+                existing = list(record.get("artifacts") or [])
+                by_key = {(item.get("type"), item.get("name"), item.get("path")): item for item in existing}
+                for item in artifacts:
+                    by_key[(item.get("type"), item.get("name"), item.get("path"))] = item
+                record["artifacts"] = list(by_key.values())
+            if linked_experiments is not None:
+                record["linked_experiments"] = linked_experiments
+            if agent_messages is not None:
+                record["agent_messages"] = agent_messages
+
+            self._commit_record(record_dir, experiment_id, record)
+            return True
 
     @classmethod
     def _deep_merge(cls, current: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -688,17 +667,18 @@ class ExperimentTracker:
         Returns:
             是否删除成功
         """
-        record, record_dir = self._load_record(experiment_id)
+        record, root = self._load_record(experiment_id)
         if record is None:
             return False
-        
-        # 删除目录
-        shutil.rmtree(record_dir / experiment_id)
-        
-        # 更新历史记录
-        self._remove_from_history(experiment_id)
-        
-        return True
+        with self._write_lock(root):
+            if self._read_record(root, experiment_id) is None:
+                return False
+            marker = root / ".pending-index.json"
+            _write_json_atomic(marker, experiment_id)
+            shutil.rmtree(root / experiment_id)
+            self._index_record(root, experiment_id, None)
+            marker.unlink()
+            return True
 
     def cleanup_old_experiments(self, keep_n: int = 10, 
                                status_filter: Optional[str] = None) -> int:
@@ -752,40 +732,83 @@ class ExperimentTracker:
 
     def _load_history(self, experiment_type: Optional[str] = None) -> List[Dict]:
         """加载历史记录"""
-        history_file = self._get_history_file(experiment_type)
-        if not history_file.exists():
-            return []
-        
-        try:
-            with open(history_file, 'r', encoding='utf-8') as f:
-                content = f.read().strip()
-                if not content:
-                    return []
-                return json.loads(content)
-        except (json.JSONDecodeError, Exception):
-            # 文件损坏或格式错误，返回空列表
-            return []
+        path = self._get_history_file(experiment_type)
+        with self._write_lock(path.parent, read_only_ok=True) as writable:
+            return self._read_history(path, writable=writable)
 
-    def _update_history(self, experiment: Dict):
-        """更新历史记录"""
-        history = self._load_history(experiment.get("experiment_type"))
-        history_file = self._get_history_file(experiment.get("experiment_type"))
-        
-        # 查找并更新或添加
-        found = False
-        for i, exp in enumerate(history):
-            if exp['experiment_id'] == experiment['experiment_id']:
-                history[i] = experiment
-                found = True
-                break
-        
-        if not found:
-            history.append(experiment)
-        
-        # 保存
-        ensure_dir(history_file.parent)
-        with open(history_file, 'w', encoding='utf-8') as f:
-            json.dump(history, f, indent=2, ensure_ascii=False)
+    @staticmethod
+    def _read_history(path: Path, *, writable=True) -> List[Dict]:
+        try:
+            rows = json.loads(path.read_bytes())
+            if not isinstance(rows, list) or not all(isinstance(r, dict) and r.get("experiment_id") for r in rows):
+                raise ValueError("invalid history rows")
+            return rows
+        except (FileNotFoundError, ValueError):
+            # Preserve the broken legacy index and recover from durable records.
+            rows = [json.loads(p.read_bytes()) for p in sorted(path.parent.glob("*/experiment_record.json"))]
+            if writable:
+                if path.exists():
+                    shutil.copy2(path, path.with_name(f"{path.stem}.{uuid4().hex}.corrupt"))
+                if rows or path.exists():
+                    _write_json_atomic(path, rows)
+            return rows
+
+    @contextmanager
+    def _write_lock(self, root, *, read_only_ok=False):
+        root.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(str(root / ".tracker.lock"))
+        marker = root / ".pending-index.json"
+        try:
+            lock.acquire()
+        except OSError as exc:
+            if not read_only_ok or exc.errno not in {errno.EROFS, errno.EACCES, errno.EPERM} or marker.exists():
+                raise
+            yield False
+            return
+        try:
+            if marker.exists():
+                eid = json.loads(marker.read_bytes())
+                if not isinstance(eid, str) or not eid or not all(c.isalnum() or c in "_-" for c in eid):
+                    raise ValueError("invalid pending experiment index entry")
+                self._index_record(root, eid, self._read_record(root, eid))
+                marker.unlink()
+            yield True
+        finally:
+            lock.release()
+
+    @staticmethod
+    def _read_record(root, eid):
+        if not eid or any(c in eid for c in ("/", "\\", ":")) or eid in {".", ".."}:
+            return None
+        path = root / eid / "experiment_record.json"
+        return json.loads(path.read_bytes()) if path.is_file() else None
+
+    def _commit_record(self, root, eid, record):
+        if record["experiment_id"] != eid:
+            raise ValueError("experiment record ID conflicts with its directory")
+        marker = root / ".pending-index.json"
+        _write_json_atomic(marker, eid)
+        _write_json_atomic(root / eid / "experiment_record.json", record)
+        self._index_record(root, eid, record)
+        marker.unlink()
+
+    def _index_record(self, root, eid, record):
+        path = root / "experiments_history.json"
+        history = self._read_history(path)
+        if record is None:
+            history = [r for r in history if r["experiment_id"] != eid]
+            for pointer in (root / "_catalog").rglob("*.json"):
+                if pointer.name == f"{eid.lower()}.json":
+                    pointer.unlink()
+        else:
+            sync_experiment_catalog(root, root / eid, record)
+            for i, old in enumerate(history):
+                if old["experiment_id"] == eid:
+                    history[i] = record
+                    break
+            else:
+                history.append(record)
+        _write_json_atomic(path, history)
 
     def _build_record(self,
                        experiment_type: str,
@@ -863,35 +886,6 @@ class ExperimentTracker:
 
         return record
 
-    def _remove_from_history(self, experiment_id: str):
-        """从历史记录中移除实验"""
-        if self._custom_experiments_dir:
-            history = [
-                exp for exp in self._load_history()
-                if exp["experiment_id"] != experiment_id
-            ]
-            ensure_dir(self.history_file.parent)
-            with open(self.history_file, "w", encoding="utf-8") as stream:
-                json.dump(history, stream, indent=2, ensure_ascii=False)
-            return
-
-        removed = False
-        for experiment_type in ("hpo", "data_processing", "orchestration"):
-            history = self._load_history(experiment_type)
-            filtered = [exp for exp in history if exp['experiment_id'] != experiment_id]
-            if len(filtered) != len(history):
-                removed = True
-            history_file = self._get_history_file(experiment_type)
-            ensure_dir(history_file.parent)
-            with open(history_file, 'w', encoding='utf-8') as f:
-                json.dump(filtered, f, indent=2, ensure_ascii=False)
-
-        if not removed:
-            history = self._load_history()
-            history = [exp for exp in history if exp['experiment_id'] != experiment_id]
-            with open(self.history_file, 'w', encoding='utf-8') as f:
-                json.dump(history, f, indent=2, ensure_ascii=False)
-
     def _get_history_file(self, experiment_type: Optional[str] = None) -> Path:
         if experiment_type is None or self._custom_experiments_dir:
             return self.history_file
@@ -902,26 +896,24 @@ class ExperimentTracker:
             return None, self.experiments_dir
         if experiment_type:
             record_dir = self._record_dir(experiment_type)
-            record_path = record_dir / experiment_id / "experiment_record.json"
-            if record_path.exists():
-                with open(record_path, 'r', encoding='utf-8') as f:
-                    return json.load(f), record_dir
-            return None, record_dir
-
-        candidate_dirs = [self.experiments_dir]
-        if not self._custom_experiments_dir:
+            candidate_dirs = [record_dir]
+        else:
+            candidate_dirs = [self.experiments_dir]
+        if not experiment_type and not self._custom_experiments_dir:
             for candidate_type in ("hpo", "data_processing", "orchestration"):
                 record_dir = get_experiment_type_dir(candidate_type)
                 if record_dir not in candidate_dirs:
                     candidate_dirs.append(record_dir)
 
         for record_dir in candidate_dirs:
-            record_path = record_dir / experiment_id / "experiment_record.json"
-            if record_path.exists():
-                with open(record_path, 'r', encoding='utf-8') as f:
-                    return json.load(f), record_dir
+            if not record_dir.exists():
+                continue
+            with self._write_lock(record_dir, read_only_ok=True):
+                record = self._read_record(record_dir, experiment_id)
+            if record is not None:
+                return record, record_dir
 
-        return None, self.experiments_dir
+        return None, candidate_dirs[0]
 
     def _record_dir(self, experiment_type: str) -> Path:
         return self.experiments_dir if self._custom_experiments_dir else get_experiment_type_dir(experiment_type)

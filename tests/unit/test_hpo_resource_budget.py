@@ -13,6 +13,49 @@ def test_resource_limit_rejects_invalid(value):
         positive_limit(value, "max_gpu_hours")
 
 
+def test_ledger_retries_transient_windows_replace_without_double_charging(tmp_path, monkeypatch):
+    from pathlib import Path
+    path = tmp_path / "budget.json"
+    now = [0.]
+    ledger = CampaignResourceBudget(path, limits={}, clock=lambda: now[0])
+    try:
+        ledger.start_stage(experiment_id="e", trial_id="t", attempt=1, stage="training", gpu_count=1, stage_id="s")
+        now[0] = 1.
+        replace = Path.replace
+        calls = []
+        def transient(source, target):
+            calls.append(target)
+            if len(calls) == 1:
+                error = PermissionError("transient writer conflict")
+                error.winerror = 5
+                raise error
+            return replace(source, target)
+        monkeypatch.setattr(Path, "replace", transient)
+        ledger.finish_stage(stage_id="s")
+        ledger.finish_stage(stage_id="s")
+        assert len(calls) == 2 and ledger.snapshot()["gpu_seconds"] == 1
+        assert len(ledger.data["stages"]) == 1
+    finally:
+        ledger.close()
+
+
+def test_campaign_preserves_deadline_spent_on_upstream_preparation(tmp_path):
+    from agent.core.deadlines import workflow_window
+    path = tmp_path / "ledger.json"
+    with workflow_window({"max_wall_seconds": 10}, {}, started_at=100):
+        budget = CampaignResourceBudget(path, limits={"max_wall_seconds": 10}, clock=lambda: 106)
+        try:
+            assert budget.snapshot()["wall_seconds_remaining"] == 4
+        finally:
+            budget.close()
+    resumed = CampaignResourceBudget(path, limits={}, resume=True, clock=lambda: 111)
+    try:
+        with pytest.raises(ResourceBudgetExhausted, match="max_wall_seconds_reached"):
+            resumed.check()
+    finally:
+        resumed.close()
+
+
 def test_ddp_evaluation_cpu_counts():
     runtime = {"device": "cuda:0", "ddp_devices": [0, 1, 2]}
     assert stage_gpu_count(runtime, "speechbrain") == 3
@@ -116,5 +159,26 @@ def test_advisor_timeout_is_bounded_and_exhaustion_does_not_fallback(tmp_path):
         with pytest.raises(ResourceBudgetExhausted):
             agent._invoke_with_readonly_tools("prompt", [])
         assert calls == [{"timeout": 5.0}, "invoke"]
+        assert len(budget.data["advisor_attempts"]) == 1
+        attempt = budget.data["advisor_attempts"][0]
+        assert attempt["seconds"] == 6 and attempt["usage"] is None
     finally:
         budget.close()
+
+
+def test_provider_usage_and_unanswered_calls_survive_ledger_recovery(tmp_path):
+    path = tmp_path / "resources.json"
+    budget = CampaignResourceBudget(path, limits={})
+    try:
+        first = budget.start_advisor_attempt("fake")
+        budget.finish_advisor_attempt(first, "success", {"input_tokens": 7, "output_tokens": 2, "total_tokens": 9})
+        budget.start_advisor_attempt("fake")
+    finally:
+        budget.close()
+    resumed = CampaignResourceBudget(path, limits={}, resume=True)
+    try:
+        saved, interrupted = resumed.data["advisor_attempts"]
+        assert saved["usage"]["total_tokens"] == 9
+        assert interrupted["status"] == "interrupted" and "usage" not in interrupted
+    finally:
+        resumed.close()

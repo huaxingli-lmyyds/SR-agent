@@ -636,6 +636,50 @@ def test_sampler_exhaustion_defers_later_advice_to_next_study(
     assert study.next_study_proposal is not None
 
 
+@pytest.mark.parametrize("case", ["batch", "exhausted", "interrupted"])
+def test_runtime_search_region_restores_global_policy(tmp_path, minimal_config, dataset_dir, monkeypatch, case):
+    tracker = ExperimentTracker(tmp_path / "experiments")
+    eid = tracker.create_hpo_experiment(config_path=str(minimal_config), data_folder=str(dataset_dir))
+    service = HPOService(tracker, evidence_gate=EvidenceGate(min_same_fidelity_trials=2))
+    space = SearchSpace([SearchParameter("lr", "categorical", choices=list(range(1, 10)))])
+    study = service.create_study(eid, space, [Objective("eer", "min")], [TrialBudget("full", epochs=1)],
+                                 strategy="grid_search", controller_mode="llm",
+                                 max_training_runs=8, candidate_batch_size=2)
+    for t in service.suggest_trials(study, 2):
+        service.record_trial(study, t.trial_id, status="running")
+        service.record_trial(study, t.trial_id, status="completed", metrics={"eer": 0.2 / t.parameters["lr"]})
+    local = [1, 2] if case == "exhausted" else [7, 8, 9]
+    proposal = StrategyProposal(action="refine_search_space", confidence=0.95,
+        search_space=SearchSpace([SearchParameter("lr", "categorical", choices=local)]).to_dict())
+    review = service.review_strategy(study, proposal)
+    assert "search_space" in review["decision"]["accepted_fields"]
+    study = service.load_study(eid)
+    assert service.has_future_candidate_capacity(study)
+    if case == "interrupted":
+        save = service.save_trial
+        def save_first(*args):
+            save(*args)
+            raise KeyboardInterrupt()
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "save_trial", save_first)
+            with pytest.raises(KeyboardInterrupt):
+                service.suggest_trials(study, 4)
+        study = service.load_study(eid)
+        service.prepare_resume(study)
+        assert study.search_phases[-2]["region_end_reason"] == "interrupted_batch_recovered"
+    else:
+        batch = service.suggest_trials(study, 4)
+        assert [t.parameters["lr"] for t in batch] == ([3, 4] if case == "exhausted" else [7, 8])
+        assert all((t.provenance["decision_id"] == review["decision"]["decision_id"]) ==
+                   (case == "batch") for t in batch)
+    restored = service.load_study(eid)
+    assert restored.search_space.to_dict() == space.to_dict()
+    assert restored.search_phases[-1]["trigger"] == "restore_search_space"
+    next_trial = service.suggest_trials(restored, 1)[0]
+    assert next_trial.parameters["lr"] == (5 if case == "exhausted" else 3)
+    assert next_trial.provenance["decision_id"] != review["decision"]["decision_id"]
+
+
 def test_training_runs_used_includes_retries(
     tmp_path,
     minimal_config,

@@ -7,8 +7,11 @@ import pickle
 from agent.utils.config_parser import ConfigParser
 
 
-def validate_verification_config(config_path: str) -> None:
+def validate_verification_config(config_path: str, *, pairs: str | None = None) -> None:
     config = ConfigParser(config_path).load_config()
+    if pairs:
+        from recipes.voxceleb.speaker_inventory import excluded_speaker_ids
+        excluded_speaker_ids(pairs, check_labels=True)
     if (
         "compute_plda" in config
         or config.get("scoring_backend", "cosine") != "cosine"

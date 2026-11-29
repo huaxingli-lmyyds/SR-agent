@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,8 @@ from typing import Any
 from agent.tasks.speaker_verification import METRIC_PROTOCOL_ID, METRIC_UNITS
 from agent.utils import ConfigParser
 from agent.utils.path_tool import resolve_config_path, resolve_project_path
+from recipes.voxceleb.speaker_inventory import excluded_speaker_ids
+from recipes.voxceleb.verification_compat import normalization_mode
 
 
 def file_sha256(path: Path) -> str:
@@ -24,61 +27,54 @@ def _resolve_required_file(value: Any, field: str, *, config: bool = False) -> P
     return path
 
 
-def _pair_members(path: Path) -> tuple[set[str], set[str]]:
-    utterances: set[str] = set()
-    speakers: set[str] = set()
-    pair_count = 0
-    with path.open("r", encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            parts = stripped.split()
-            if len(parts) != 3:
-                raise ValueError(
-                    f"malformed validation pair at {path}:{line_number}: "
-                    "expected '<label> <enrol_utt> <test_utt>'"
-                )
-            try:
-                label = int(parts[0])
-            except ValueError as exc:
-                raise ValueError(
-                    f"malformed validation label at {path}:{line_number}: {parts[0]!r}"
-                ) from exc
-            if label not in {0, 1}:
-                raise ValueError(
-                    f"validation label must be 0 or 1 at {path}:{line_number}"
-                )
-            for raw in parts[1:]:
-                utterance = raw[:-4] if raw.lower().endswith(".wav") else raw
-                utterance = utterance.replace("\\", "/").strip("/")
-                if not utterance or "/" not in utterance:
-                    raise ValueError(
-                        f"invalid validation utterance at {path}:{line_number}: {raw!r}"
-                    )
-                utterances.add(utterance)
-                speakers.add(utterance.split("/", 1)[0])
-            pair_count += 1
-    if pair_count == 0:
-        raise ValueError(f"validation_pairs contains no pairs: {path}")
-    return utterances, speakers
-
-
-def _assert_exclusion_covers_validation(
-    validation_pairs: Path,
-    training_exclusion_pairs: Path,
-) -> None:
-    validation_utterances, validation_speakers = _pair_members(validation_pairs)
-    excluded_utterances, excluded_speakers = _pair_members(training_exclusion_pairs)
-    if not (
-        validation_utterances <= excluded_utterances
-        or validation_speakers <= excluded_speakers
-    ):
+def validate_training_exclusions(validation_pairs: Path, training_exclusion_pairs: Path,
+                                 *, heldout_pairs: Path | None = None) -> None:
+    validation_speakers = excluded_speaker_ids(validation_pairs)
+    excluded_speakers = excluded_speaker_ids(training_exclusion_pairs)
+    if not validation_speakers <= excluded_speakers:
         missing = sorted(validation_speakers - excluded_speakers)
         raise ValueError(
             "training_exclusion_pairs does not cover all validation speakers; "
             f"missing: {', '.join(missing[:10])}"
         )
+    if heldout_pairs is not None:
+        heldout_speakers = excluded_speaker_ids(heldout_pairs, check_labels=True)
+        if heldout_speakers & validation_speakers:
+            raise ValueError("held-out test speakers overlap validation speakers")
+        if not heldout_speakers <= excluded_speakers:
+            raise ValueError("training_exclusion_pairs does not cover all held-out test speakers")
+
+
+def _check_generated_exclusions(
+    validation: Path, exclusions: Path, validation_hash: str, exclusion_hash: str
+) -> None:
+    """Check the generator's held-out membership before dispatching any Trial."""
+    manifest = validation.with_name("hpo_validation_manifest.json")
+    if validation.name != "hpo_validation.txt" or not manifest.is_file():
+        return
+    record = json.loads(manifest.read_bytes())
+    integrity = record.get("integrity") if isinstance(record, dict) else None
+    if (not isinstance(integrity, dict)
+            or integrity.get("hpo_validation_sha256") != validation_hash
+            or integrity.get("validation_test_speaker_overlap") != 0):
+        raise ValueError(f"generated validation protocol conflicts with manifest: {manifest}")
+
+    expected = integrity.get("training_exclusions_sha256")
+    if expected == exclusion_hash:
+        return
+    reference = validation.with_name("training_exclusions.txt")
+    if expected and reference.is_file() and file_sha256(reference) == expected:
+        if not excluded_speaker_ids(reference) <= excluded_speaker_ids(exclusions):
+            raise ValueError("training_exclusion_pairs does not cover all held-out test speakers")
+        return
+    # Older manifests only fingerprint the original final-test membership.
+    original = record.get("test_pairs")
+    if isinstance(original, str) and original:
+        heldout = Path(original)
+        if heldout.is_file() and file_sha256(heldout) == integrity.get("test_pairs_sha256"):
+            validate_training_exclusions(validation, exclusions, heldout_pairs=heldout)
+            return
+    raise ValueError(f"cannot verify held-out test exclusions against manifest: {manifest}")
 
 
 def resolve_hpo_validation_protocol(
@@ -110,7 +106,7 @@ def resolve_hpo_validation_protocol(
         verification_value, "verification_config", config=True
     )
     try:
-        ConfigParser(str(verification_config)).load_config(resolve_references=True)
+        config = ConfigParser(str(verification_config)).load_config(resolve_references=True)
     except Exception as exc:
         raise ValueError(
             f"invalid HPO verification_config: {verification_config}: {exc}"
@@ -130,7 +126,7 @@ def resolve_hpo_validation_protocol(
     training_exclusion_pairs = _resolve_required_file(
         training_exclusion_value, "training_exclusion_pairs"
     )
-    _assert_exclusion_covers_validation(validation_pairs, training_exclusion_pairs)
+    validate_training_exclusions(validation_pairs, training_exclusion_pairs)
 
     resolved = {
         **runtime,
@@ -143,6 +139,18 @@ def resolve_hpo_validation_protocol(
         "metric_protocol": METRIC_PROTOCOL_ID,
         "metric_units": dict(METRIC_UNITS),
     }
+    _check_generated_exclusions(validation_pairs, training_exclusion_pairs,
+                                resolved["validation_pairs_sha256"], resolved["training_exclusion_pairs_sha256"])
+    resolved.pop("cohort_protocol", None)
+    mode = normalization_mode(config.get("score_norm"))
+    if mode:
+        cohort = {"version": 1, "mode": mode}
+        configured = resolve_project_path(config["train_data"])
+        if configured != (resolve_project_path(config["save_folder"]) / "train.csv").resolve():
+            cohort["csv_sha256"] = file_sha256(configured)
+        resolved["cohort_protocol"] = cohort
+    if persisted and resolved.get("cohort_protocol") != persisted.get("cohort_protocol"):
+        raise ValueError("persisted normalization cohort protocol changed or predates frozen exclusions")
     for field in (
         "verification_config_sha256",
         "validation_pairs_sha256",
@@ -173,4 +181,5 @@ __all__ = [
     "file_sha256",
     "metric_protocol_record",
     "resolve_hpo_validation_protocol",
+    "validate_training_exclusions",
 ]

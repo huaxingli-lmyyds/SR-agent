@@ -73,6 +73,8 @@ class TrialExecutor:
         from agent.tools.training_tools import TrainModel
 
         parameters = dict(trial.parameters)
+        if runtime_options.get("training_seed") is not None:
+            parameters.setdefault("seed", runtime_options["training_seed"])
         model_family = str(parameters.pop("model_family", default_model_family))
         implementation = str(
             parameters.pop("implementation", default_implementation)

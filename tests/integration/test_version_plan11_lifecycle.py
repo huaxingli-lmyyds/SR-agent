@@ -8,7 +8,21 @@ from agent.agents.communication import AgentTaskRequest
 from agent.agents.coordination import AgentRegistration, AgentRegistry
 from agent.agents.data_processing_agent import DataProcessingAgent
 from agent.agents.orchestrator import CoordinatorAgent
+from agent.agents.orchestration_workflow import OrchestrationDecisionPolicy
 from agent.memory import MemoryService
+
+
+def test_resume_keeps_transitive_prerequisites_of_evaluation():
+    registry = AgentRegistry()
+    for name, parents in (
+        ("data_processing_agent", ()), ("hpo_agent", ("data_processing_agent",)),
+        ("credentials", ()), ("evaluation_assets", ("credentials",)),
+        ("evaluation_agent", ("evaluation_assets", "hpo_agent")), ("independent", ()),
+    ):
+        registry.register(AgentRegistration(name, ("run",), object, requires=parents))
+    selected = OrchestrationDecisionPolicy().order_for_context(registry, {"resume_experiment_id": "saved"})
+    assert set(selected) == {"credentials", "evaluation_assets", "hpo_agent", "evaluation_agent"}
+    assert selected.index("credentials") < selected.index("evaluation_assets") < selected.index("evaluation_agent")
 
 
 def test_feedback_and_decision_survive_agent_and_record_boundary(
@@ -121,3 +135,26 @@ def test_data_workflow_exception_does_not_leave_running_record(
     assert (
         record["status"] == "failed" and "consultation_mode" in record["error"]
     )
+
+
+def test_concurrent_data_tasks_keep_their_own_lineage(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from agent.data_processing.workflow import DataProcessingWorkflow
+
+    barrier = Barrier(2)
+    def advisor(state):
+        barrier.wait(timeout=10)
+        return {}
+    workflow = DataProcessingWorkflow(strategy_advisor=advisor)
+    def run(name):
+        source = tmp_path / name
+        source.mkdir()
+        (source / "data.txt").write_text(name)
+        result = workflow.run({"dataset_uri": str(source), "dataset_type": "text",
+                               "output_path": str(tmp_path / "versions" / f"{name}.json")})
+        assert result["status"] == "success", result.get("error")
+        assert result["plan"]["dataset"]["source_uri"] == str(source)
+        return result["published_version"]["consumer_uri"]
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert list(workers.map(run, ("a", "b"))) == [str(tmp_path / "a"), str(tmp_path / "b")]

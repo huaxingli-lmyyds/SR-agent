@@ -4,6 +4,7 @@ from agent.hpo import HPOService, Objective, SearchParameter, SearchSpace, Trial
 from agent.hpo.protocol import (
     METRIC_PROTOCOL_ID,
     resolve_hpo_validation_protocol,
+    validate_training_exclusions,
 )
 
 
@@ -17,6 +18,47 @@ def _inputs(tmp_path):
         encoding="utf-8",
     )
     return config, pairs
+
+
+def test_comparison_requires_coverage_of_separate_heldout_speakers(tmp_path):
+    _, validation = _inputs(tmp_path)
+    test = tmp_path / "heldout.txt"
+    test.write_text("1 test1/a.wav test1/b.wav\n0 test1/a.wav test2/c.wav\n")
+    with pytest.raises(ValueError, match="cover all held-out"):
+        validate_training_exclusions(validation, validation, heldout_pairs=test)
+    with pytest.raises(ValueError, match="overlap"):
+        validate_training_exclusions(validation, validation, heldout_pairs=validation)
+    exclusions = tmp_path / "merged.txt"
+    exclusions.write_bytes(validation.read_bytes() + test.read_bytes())
+    validate_training_exclusions(validation, exclusions, heldout_pairs=test)
+
+
+def test_normalized_study_cannot_resume_with_changed_or_unverified_cohort(tmp_path):
+    config, validation = _inputs(tmp_path)
+    cohort = tmp_path / "independent.csv"
+    cohort.write_text("spk_id\ntrain\n")
+    config.write_text(f"score_norm: s-norm\nsave_folder: {tmp_path.as_posix()}\ntrain_data: {cohort.as_posix()}\n")
+    runtime = {"verification_config": config, "validation_pairs": validation, "training_exclusion_pairs": validation}
+    resolved = resolve_hpo_validation_protocol(runtime, require_explicit=True)
+    saved = {"metric_protocol": resolved["metric_protocol"], "cohort_protocol": resolved["cohort_protocol"]}
+    resolve_hpo_validation_protocol(runtime, persisted_execution=saved, require_explicit=False)
+    with pytest.raises(ValueError, match="cohort protocol"):
+        resolve_hpo_validation_protocol(runtime, persisted_execution={"metric_protocol": METRIC_PROTOCOL_ID}, require_explicit=False)
+    cohort.write_text("spk_id\nchanged\n")
+    with pytest.raises(ValueError, match="cohort protocol"):
+        resolve_hpo_validation_protocol(runtime, persisted_execution=saved, require_explicit=False)
+
+
+@pytest.mark.parametrize("rows,message", [
+    ("0 a/s/1.wav b/s/1.wav\n", "both positive and negative"),
+    ("0 a/s/1.wav b/s/1.wav\n1 a/s/1.wav b/s/2.wav\n", "label conflicts"),
+])
+def test_speechbrain_preflight_rejects_unscorable_protocol_before_training(tmp_path, rows, message):
+    from agent.runners.speechbrain_validation import validate_verification_config
+    config, pairs = _inputs(tmp_path)
+    pairs.write_text(rows)
+    with pytest.raises(ValueError, match=message):
+        validate_verification_config(str(config), pairs=str(pairs))
 
 
 @pytest.mark.parametrize(

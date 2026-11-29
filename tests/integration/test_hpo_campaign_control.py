@@ -190,15 +190,119 @@ def test_interrupted_campaign_review_retries_without_retraining(
     assert decision["consultation"]["attempts"] == 2
 
 
-@pytest.mark.parametrize("total,expected", [(26, [13, 11]), (23, [13])])
+@pytest.mark.parametrize("interrupt_after_reservation", [False, True])
+def test_resume_campaign_from_first_study_consumes_saved_decision_once(
+    campaign_run, monkeypatch, interrupt_after_reservation
+):
+    agent, request, training = campaign_run
+    calls = []
+
+    def choose(prompt):
+        evidence = json.loads(prompt)["context"]["studies"]
+        calls.append(evidence[-1]["study_id"])
+        return {"plan_id": "compact" if len(evidence) == 1 else "stop",
+                "reason": "retain confirmation within budget", "evidence_study_ids": [calls[-1]]}
+
+    monkeypatch.setattr(agent, "_request_campaign_decision", choose)
+    create = agent._create_study_record
+
+    def interrupt(tracker, campaign, index, *args):
+        if index == 1:
+            if interrupt_after_reservation:
+                create(tracker, campaign, index, *args)
+            raise KeyboardInterrupt()
+        return create(tracker, campaign, index, *args)
+
+    monkeypatch.setattr(agent, "_create_study_record", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        agent.execute_task(request)
+    first_id = agent._resource_experiment_ids[0]
+    assert len(training) == 4 and len(calls) == 1
+    monkeypatch.setattr(agent, "_create_study_record", create)
+    resume = AgentTaskRequest(agent.action, "recover Campaign",
+                              context={"resume_experiment_id": first_id, "resume_campaign": True})
+    for _ in range(2):
+        result = agent.execute_task(resume)
+        assert result.status == "success", result.error
+        summaries = result.summary["campaign"]["study_summaries"]
+        assert [s["training_runs"] for s in summaries] == [4, 2]
+        assert summaries[0]["continuation_decision"]["applied_experiment_id"] == summaries[1]["experiment_id"]
+        assert result.summary["campaign"]["stop_reason"] == "controller_stop"
+        assert len(training) == 6 and len(calls) == 2
+
+
+def test_initial_campaign_reservation_replays_frozen_plan_without_planning_again(campaign_run, monkeypatch):
+    agent, request, training = campaign_run
+    request.context.update(controller_mode="fixed")
+    request.budget.update(max_studies=2, max_training_runs=2, max_total_training_runs=4)
+    create = agent._create_study_record
+    reserved = []
+    def interrupt(*args):
+        reserved.append(create(*args))
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(agent, "_create_study_record", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        agent.execute_task(request)
+    monkeypatch.setattr(agent, "_create_study_record", create)
+    result = agent.execute_task(AgentTaskRequest(agent.action, "recover first launch",
+        context={"resume_experiment_id": reserved[0], "resume_campaign": True}))
+    assert result.status == "success", result.error
+    assert result.experiment_ids["campaign"][0] == reserved[0]
+    assert len(training) == 4
+
+
+@pytest.mark.parametrize("exhaust_first", [False, True])
+def test_controller_comparison_executes_and_accounts_for_invalid_model_replies(
+    tmp_path, minimal_config, dataset_dir, monkeypatch, exhaust_first
+):
+    from types import SimpleNamespace
+    from scripts.experiments.run_hpo_optimization_comparison import main
+    monkeypatch.setitem(RUNNER_ADAPTERS, "fake", FakeRunnerAdapter())
+    class TestAgent(HPOAgent):
+        def __init__(self, **kwargs):
+            super().__init__(runner="fake", verbose=False, **kwargs)
+            self._llm = SimpleNamespace(invoke=lambda _: SimpleNamespace(
+                content="invalid", usage_metadata={"total_tokens": 9}))
+        def _bind_resource_budget(self, request, campaign, **kwargs):
+            super()._bind_resource_budget(request, campaign, **kwargs)
+            if exhaust_first and request.context["controller_mode"] == "fixed":
+                self._resource_budget.data["deadline_epoch"] = self._resource_budget.clock() - 1
+                self._resource_budget.check()
+    monkeypatch.setattr("agent.agents.hpo_agent.HPOAgent", TestAgent)
+    pairs = tmp_path / "validation.txt"
+    pairs.write_text("1 val1/a.wav val1/b.wav\n0 val1/a.wav val2/a.wav\n")
+    request = {
+        "comparison": "controllers", "seeds": [11], "config_path": str(minimal_config),
+        "context": {"sampler": "random_search", "pruner": "none", "data_folder": str(dataset_dir),
+                    "runtime_options": {"device": "cpu", "verification_config": str(minimal_config),
+                                        "validation_pairs": str(pairs), "training_exclusion_pairs": str(pairs)}},
+        "budget": {"max_training_runs": 1, "max_gpu_hours": 1},
+    }
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(request))
+    output = tmp_path / "comparison"
+    assert main(["--request", str(path), "--output", str(output), "--execute"]) == int(exhaust_first)
+    rows = json.loads((output / "comparison.json").read_text())["arms"]
+    assert [row["controller_mode"] for row in rows] == ["fixed", "rule", "llm"]
+    assert all(row["status"] == "success" and row["gpu_hours"] == 0 for row in rows[1:])
+    assert rows[0]["budget_exhausted"] == exhaust_first
+    assert [row["advisor_attempt_count"] for row in rows[:2]] == [0, 0]
+    assert rows[-1]["advisor_attempt_count"] > 0 and rows[-1]["advisor_usage_complete"]
+    assert rows[-1]["advisor_observed_tokens"] == 9 * rows[-1]["advisor_attempt_count"]
+
+
+@pytest.mark.parametrize("total,decisions,expected", [
+    (26, None, [13, 11]), (23, None, [13]), (26, [], [13, 13]),
+])
 def test_cross_stage_campaign_reserves_complete_promotion_brackets(
-    campaign_run, monkeypatch, total, expected
+    campaign_run, monkeypatch, total, decisions, expected
 ):
     agent, request, training = campaign_run
     request.context.update(
         sampler="tpe",
         pruner="successive_halving",
         cross_stage_probes=True,
+        cross_stage_decisions=decisions,
         budgets=[
             {"stage": str(n), "epochs": n, "data_fraction": 1.0}
             for n in (1, 2, 3)
@@ -219,6 +323,7 @@ def test_cross_stage_campaign_reserves_complete_promotion_brackets(
     )
 
     def compact(prompt):
+        assert decisions is None, "ablated Campaign boundary requested advice"
         context = json.loads(prompt)["context"]
         return {
             "plan_id": "compact",
@@ -234,6 +339,8 @@ def test_cross_stage_campaign_reserves_complete_promotion_brackets(
         for s in result.summary["campaign"]["study_summaries"]
     ] == expected
     assert len(training) == sum(expected)
+    if decisions == []:
+        assert result.summary["campaign"]["study_summaries"][0]["continuation_decision"]["source"] == "rule"
     if total == 23:
         assert (
             result.summary["campaign"]["stop_reason"]

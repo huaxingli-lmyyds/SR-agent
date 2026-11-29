@@ -90,6 +90,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Resume the persisted HPO Study for an existing experiment id.",
     )
     parser.add_argument(
+        "--resume-campaign", action="store_true",
+        help="Resume the latest Study in this Campaign and execute its remaining frozen search budget.",
+    )
+    parser.add_argument(
         "--reset-failure-guard",
         action="store_true",
         help="After repairing a system failure, explicitly unblock a resumed HPO Study.",
@@ -257,12 +261,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            "Optional pairs file whose speakers are excluded from training; "
-            "defaults to --validation-pairs and must cover it."
+            "HPO training exclusion pairs. Include validation and held-out test speakers, "
+            "or use the exclusion file from the prepared dataset."
         ),
     )
-    parser.add_argument("--primary-metric", type=str, default="eer")
-    parser.add_argument("--metric-mode", choices=["min", "max"], default="min")
+    parser.add_argument("--primary-metric", type=str)
+    parser.add_argument("--metric-mode", choices=["min", "max"])
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument(
         "--config-path",
@@ -279,9 +283,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def build_context(args: argparse.Namespace) -> dict[str, Any]:
     context: dict[str, Any] = {
         "strategy": args.strategy,
-        "primary_metric": args.primary_metric,
-        "metric_mode": args.metric_mode,
     }
+    if args.primary_metric or not args.resume_experiment_id:
+        context["primary_metric"] = args.primary_metric or "eer"
+    if args.metric_mode or not args.resume_experiment_id:
+        context["metric_mode"] = args.metric_mode or "min"
     if args.cross_stage_probes:
         if args.hypothesis_probes:
             raise SystemExit("select either --cross-stage-probes or --hypothesis-probes")
@@ -304,6 +310,10 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         context["pruner"] = args.pruner
     if args.resume_experiment_id is not None:
         context["resume_experiment_id"] = args.resume_experiment_id
+    if getattr(args, "resume_campaign", False):
+        if not args.resume_experiment_id:
+            raise SystemExit("--resume-campaign requires --resume-experiment-id")
+        context["resume_campaign"] = True
     if args.reset_failure_guard:
         if not args.resume_experiment_id:
             raise SystemExit("--reset-failure-guard requires --resume-experiment-id")

@@ -42,7 +42,7 @@ class ManagedTrialExecutor(TrialExecutor):
             continuation = prepare_continuation(service, study, trial, options)
             parameters = dict(trial.parameters)
             if options.get("training_seed") is not None:
-                parameters["seed"] = options["training_seed"]
+                parameters.setdefault("seed", options["training_seed"])
             train = yield from self._tool(TrainModel, {**common,
                 "attempt_id": f"attempt_{attempt}",
                 "parameters_json": json.dumps(parameters), "budget_json": json.dumps(trial.budget.to_dict()),

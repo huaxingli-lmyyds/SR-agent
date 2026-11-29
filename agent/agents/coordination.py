@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence
 
 from agent.agents.communication import AgentTaskRequest, AgentTaskResult, MessageService
+from agent.core.deadlines import remaining_wall_seconds, ResourceBudgetExhausted
 
 
 class CoordinatedAgent(Protocol):
@@ -138,6 +139,7 @@ class TaskDispatcher:
         started_at = datetime.now().isoformat()
         request_message = self.message_service.send_task(self.sender, agent_type, request)
         try:
+            remaining_wall_seconds()
             agent = self.registry.create(agent_type, request.action)
             result = agent.execute_task(request)
             if not isinstance(result, AgentTaskResult):
@@ -146,6 +148,11 @@ class TaskDispatcher:
                 raise ValueError("agent task status must be 'success' or 'failed'")
             if result.request_id not in {None, request.request_id}:
                 raise ValueError("agent result request_id does not match the request")
+            if result.status == "success":
+                try:
+                    remaining_wall_seconds()
+                except ResourceBudgetExhausted as exc:
+                    result.status, result.error = "failed", str(exc)
         except Exception as exc:
             result = AgentTaskResult(
                 status="failed",

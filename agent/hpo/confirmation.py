@@ -1,5 +1,4 @@
 """Budgeted, restart-safe confirmation that never feeds the search sampler."""
-from collections import defaultdict
 import json
 from pathlib import Path
 import random
@@ -38,24 +37,17 @@ def reserve(campaign, options, budget, budgets, *, seed=0, special_probes=False)
     campaign.control_state["phase"] = "search"
 
 
-def select_candidates(trials, objective, count):
-    groups = defaultdict(list)
-    for experiment, trial in trials:
-        if trial.status in {"completed", "promoted"} and is_finite_metric(trial.metrics.get(objective.metric)):
-            groups[budget_key(trial.budget.to_dict())].append((experiment, trial))
+def select_candidates(trials, objective, count, final_budget):
+    target = budget_key(final_budget)
+    eligible = [(exp, t) for exp, t in trials if t.status in {"completed", "promoted"}
+                and is_finite_metric(t.metrics.get(objective.metric))
+                and budget_key(t.budget.to_dict()) == target]
     sign = 1 if objective.mode == "min" else -1
-    fallback = []
-    for key in sorted(groups, key=lambda k: (k[0] or 0, k[1]), reverse=True):
-        unique = {}
-        for exp, trial in sorted(groups[key], key=lambda item: (sign*item[1].metrics[objective.metric], item[1].trial_id)):
-            signature = json.dumps({k:v for k,v in trial.parameters.items() if k != "seed"}, sort_keys=True)
-            unique.setdefault(signature, (exp, trial))
-        items = list(unique.values())
-        if len(items) >= count:
-            return items[:count]
-        if len(items) > len(fallback):
-            fallback = items
-    return fallback[:count]
+    unique = {}
+    for exp, trial in sorted(eligible, key=lambda item: (sign * item[1].metrics[objective.metric], item[1].trial_id)):
+        signature = json.dumps({k: v for k, v in trial.parameters.items() if k != "seed"}, sort_keys=True)
+        unique.setdefault(signature, (exp, trial))
+    return list(unique.values())[:count]
 
 
 def summarize(groups, seeds, objective):
@@ -71,6 +63,11 @@ def summarize(groups, seeds, objective):
             "min": min(values), "max": max(values), "sample_count": len(values)})
     rows.sort(key=lambda g: ((1 if objective.mode == "min" else -1)*g["mean"], g["experiment_id"]))
     winner = rows[0]
+    metric_means = {objective.metric: winner["mean"]}
+    for name in ("eer", "min_dcf"):
+        values = [(o.get("metrics") or {}).get(name) for o in winner["observations"]]
+        if name != objective.metric and all(is_finite_metric(v) for v in values):
+            metric_means[name] = statistics.mean(values)
     model = min(winner["observations"], key=lambda o: (1 if objective.mode == "min" else -1)*o["metric"])
     differences = []
     if len(rows) > 1:
@@ -80,7 +77,8 @@ def summarize(groups, seeds, objective):
     return {"status": "completed", "groups": rows, "paired_differences": differences,
         "evidence": "limited_seed_replication; no statistical_significance_claim",
         "confirmed_best": {"experiment_id": winner["experiment_id"], "parameters": winner["parameters"],
-            "mean": winner["mean"], "trial_id": model["trial_id"], "selection_basis": "configuration_mean;artifact_best_observed_seed"}}
+            "mean": winner["mean"], "metric_means": metric_means,
+            "trial_id": model["trial_id"], "selection_basis": "configuration_mean;artifact_best_observed_seed"}}
 
 
 def run_confirmation(agent, tracker, service, campaign, search_best, search_experiment, options, data_folder):
@@ -93,6 +91,14 @@ def run_confirmation(agent, tracker, service, campaign, search_best, search_expe
     if manifest_path.exists():
         state = json.loads(manifest_path.read_text(encoding="utf-8"))
         campaign.control_state["confirmation"] = state
+        for candidate in state.get("candidates", []):
+            source = service.load_trial(candidate["source_experiment"], candidate["source_trial_id"])
+            if budget_key(source.budget.to_dict()) != budget_key(campaign.confirmation_signature["final_budget"]):
+                raise ValueError("saved confirmation candidate has an incompatible search budget")
+            record = tracker.get_experiment(candidate["experiment_id"]) or {}
+            saved_runtime = (record.get("execution") or {}).get("training_runtime_options") or {}
+            if saved_runtime.get("training_seed") is not None:
+                raise ValueError("saved confirmation used a fixed runtime training_seed; independent seeds cannot be verified")
     def persist():
         _write_json_atomic(manifest_path, state)
         for summary in campaign.study_summaries:
@@ -106,9 +112,11 @@ def run_confirmation(agent, tracker, service, campaign, search_best, search_expe
     if not state.get("candidates"):
         all_trials = [(s["experiment_id"], t) for s in campaign.study_summaries for t in service.list_trials(s["experiment_id"])]
         used = {t.parameters.get("seed") for _,t in all_trials}
+        used.add(options.get("training_seed"))
         while any(seed in used for seed in state["seeds"]):
             state["seeds"] = [seed+1 for seed in state["seeds"]]
-        selected = select_candidates(all_trials, campaign.objective, state["top_k"])
+        selected = select_candidates(all_trials, campaign.objective, state["top_k"],
+                                     campaign.confirmation_signature["final_budget"])
         state["candidates"] = [{"source_experiment": exp, "source_trial_id": t.trial_id, "parameters": {k:v for k,v in t.parameters.items() if k != "seed"},
             "experiment_id": f"confirmation_{campaign.campaign_id}_{i}"} for i,(exp,t) in enumerate(selected)]
         state["reserved_runs"] = len(selected)*len(state["seeds"])
@@ -120,12 +128,14 @@ def run_confirmation(agent, tracker, service, campaign, search_best, search_expe
             source = tracker.get_experiment(candidate["source_experiment"])
             source_study = service.load_study(candidate["source_experiment"])
             runtime = {**options, "promotion_training": "restart", "managed_execution": True}
+            runtime.pop("training_seed", None)  # Confirmation grid owns the per-Trial seed.
             runtime.pop("training_control", None)  # Confirmation uses its full fixed budget.
             source_trial = service.load_trial(candidate["source_experiment"], candidate["source_trial_id"])
             observed = source_trial.cost.get("managed_training_result", {}).get("extensions", {}).get("speechbrain", {}).get("runtime", {})
             if observed.get("training_manifests"):
                 runtime["frozen_data"] = observed["training_manifests"]
-            execution = {**source["execution"], "training_runtime_options": runtime}
+            execution = {**source["execution"], "training_runtime_options": runtime,
+                         "confirmation_source_experiment": candidate["source_experiment"]}
             if tracker.get_experiment(experiment) is None:
                 tracker.create_hpo_experiment(config_path=str(tracker.get_config_snapshot(candidate["source_experiment"])),
                     data_folder=data_folder, task=source["task"], model=source["model"], execution=execution,
@@ -150,7 +160,9 @@ def run_confirmation(agent, tracker, service, campaign, search_best, search_expe
                 from .policies import SystemFailureBlocked
                 raise SystemFailureBlocked("system failure during confirmation", guard)
             observations = [{"seed": t.parameters["seed"], "trial_id": t.trial_id, "status": t.status,
-                             "metric": t.metrics.get(campaign.objective.metric)} for t in scheduled.trials]
+                             "metric": t.metrics.get(campaign.objective.metric),
+                             "metrics": {k: t.metrics[k] for k in ("eer", "min_dcf") if is_finite_metric(t.metrics.get(k))}}
+                            for t in scheduled.trials]
             groups.append({"experiment_id": experiment, "parameters": candidate["parameters"], "observations": observations})
             state["training_runs"] = sum(service.training_runs_used(service.load_study(e)) for e in state["studies"])
             persist()

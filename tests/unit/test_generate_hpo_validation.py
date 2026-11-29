@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from scripts.tools.generate_hpo_validation import generate_protocol
+from agent.hpo.protocol import resolve_hpo_validation_protocol
 
 
 def _audio(root: Path, speaker: str, sessions: int = 2, per_session: int = 3):
@@ -81,6 +82,41 @@ def test_generates_balanced_deterministic_speaker_disjoint_protocol(tmp_path):
         "training_exclusions.txt"
     )
     assert saved["integrity"]["training_exclusions_sha256"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_hpo_preflight_binds_generated_protocol_to_heldout_speakers(tmp_path, legacy):
+    data, heldout = _dataset(tmp_path)
+    manifest = generate_protocol(data_folder=data, test_pairs=heldout, output_dir=tmp_path,
+                                 validation_speakers=2, positive_pairs=2, negative_pairs=2)
+    manifest_file = tmp_path / "hpo_validation_manifest.json"
+    if legacy:
+        del manifest["integrity"]["training_exclusions_sha256"]
+        manifest_file.write_text(json.dumps(manifest))
+    config = tmp_path / "verification.yaml"
+    config.write_text("verification_file: unused.txt\n")
+    pairs = tmp_path / "hpo_validation.txt"
+    exclusions = tmp_path / "training_exclusions.txt"
+    def preflight(exclude):
+        return resolve_hpo_validation_protocol(
+            {"verification_config": config, "validation_pairs": pairs,
+             "training_exclusion_pairs": exclude}, require_explicit=True)
+
+    with pytest.raises(ValueError, match="held-out"):
+        preflight(pairs)
+    assert preflight(exclusions)["training_exclusion_pairs"] == str(exclusions)
+    alternate = tmp_path / "extra.txt"
+    alternate.write_bytes(exclusions.read_bytes() + b"1 extra/a.wav extra/b.wav\n")
+    if not legacy:
+        heldout.unlink()
+    assert preflight(alternate)["training_exclusion_pairs"] == str(alternate)
+    if legacy:
+        heldout.write_bytes(b"1 unknown/a.wav unknown/b.wav\n")
+        with pytest.raises(ValueError, match="held-out"):
+            preflight(exclusions)
+    pairs.write_bytes(pairs.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="manifest"):
+        preflight(exclusions)
 
 
 def test_rejects_missing_test_audio_before_writing(tmp_path):

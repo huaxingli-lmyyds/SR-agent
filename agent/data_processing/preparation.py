@@ -6,10 +6,15 @@ import csv
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+from io import BytesIO
 from math import gcd, isfinite
 from pathlib import Path
 import random
 import tempfile
+from uuid import uuid4
+
+from filelock import FileLock
+from agent.core.deadlines import remaining_wall_seconds
 
 from .contracts import DataOperationResult, OperationImpact
 
@@ -82,6 +87,7 @@ def _inventory(source: Path, options: PreparationOptions):
                     "labels_csv requires path,speaker_id and optional session_id columns"
                 )
             for item in reader:
+                remaining_wall_seconds()
                 relative = Path(item["path"])
                 if relative.is_absolute():
                     raise ValueError(
@@ -95,7 +101,8 @@ def _inventory(source: Path, options: PreparationOptions):
                     )
                 )
     else:
-        for path in sorted(root.rglob("*")):
+        for path in root.rglob("*"):
+            remaining_wall_seconds()
             if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
                 parts = path.relative_to(root).parts
                 if len(parts) < 2:
@@ -110,6 +117,7 @@ def _inventory(source: Path, options: PreparationOptions):
     seen = set()
     result = []
     for path, speaker, session in rows:
+        remaining_wall_seconds()
         resolved = path.resolve()
         if not resolved.is_relative_to(root.resolve()):
             raise ValueError("audio path escapes raw audio root")
@@ -214,7 +222,7 @@ def _pairs(rows):
     return list(unique.values())
 
 
-def prepare_audio(source, output, options=None):
+def prepare_audio(source, output, options=None, *, inventory=None):
     """Never modify source audio; publish only a complete derived directory."""
     import numpy as np
     import soundfile as sf
@@ -236,7 +244,8 @@ def prepare_audio(source, output, options=None):
         raise ValueError(
             "prepared output already exists; use a new dataset version directory"
         )
-    inventory = _inventory(source, options)
+    if inventory is None:
+        inventory = _inventory(source, options)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
         prefix=".prepare-", dir=output.parent
@@ -245,9 +254,16 @@ def prepare_audio(source, output, options=None):
         staging.mkdir()
         retained, rejected, digests = [], [], {}
         for item in inventory:
+            remaining_wall_seconds()
+            audio_source = item["source"]
+            if "source_sha256" in item:
+                content = audio_source.read_bytes()
+                if sha256(content).hexdigest() != item["source_sha256"]:
+                    raise ValueError(f"source audio changed during preparation: {item['relative']}")
+                audio_source = BytesIO(content)
             try:
                 audio, rate = sf.read(
-                    item["source"], dtype="float32", always_2d=True
+                    audio_source, dtype="float32", always_2d=True
                 )
                 if (
                     not np.isfinite(audio).all()
@@ -264,7 +280,9 @@ def prepare_audio(source, output, options=None):
                 pcm = (np.clip(audio, -1, 1) * 32767).round().astype("<i2")
                 digest = sha256(pcm.tobytes()).hexdigest()
             except (OSError, RuntimeError, ValueError) as exc:
-                rejected.append({"path": item["relative"], "reason": str(exc)})
+                # libsndfile includes a BytesIO memory address in decoder errors.
+                reason = "unreadable_audio" if isinstance(exc, sf.SoundFileError) else str(exc)
+                rejected.append({"path": item["relative"], "reason": reason})
                 continue
             if digest in digests:
                 if digests[digest] != item["speaker"]:
@@ -364,6 +382,69 @@ def prepare_audio(source, output, options=None):
     }
 
 
+def cached_preparation(source, cache, options):
+    """Share fully published generations across tasks using the same raw inputs."""
+    import numpy
+    import scipy
+    import soundfile
+
+    source, cache = Path(source).resolve(), Path(cache).resolve()
+    if cache.is_relative_to(source) or source.is_relative_to(cache):
+        raise ValueError("preparation cache must be separate from raw audio")
+    inventory = _inventory(source, options)
+    # Increment the format version when normalization, splitting or pair generation changes.
+    settings = {k: v for k, v in asdict(options).items() if k != "labels_csv"}
+    protocol = ["speaker_preparation_v1", str(source), settings, numpy.__version__,
+                scipy.__version__, soundfile.__version__, soundfile.__libsndfile_version__]
+    key = sha256(json.dumps(protocol, sort_keys=True).encode())
+    for item in inventory:
+        remaining_wall_seconds()
+        digest = sha256()
+        with item["source"].open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                remaining_wall_seconds()
+                digest.update(chunk)
+        item["source_sha256"] = digest.hexdigest()
+        key.update(json.dumps([item[k] for k in ("relative", "speaker", "session", "source_sha256")]).encode())
+    entry = cache / key.hexdigest()
+    entry.mkdir(parents=True, exist_ok=True)
+    index = entry / "published.json"
+    pending = entry / ".building"
+    timeout = remaining_wall_seconds()
+    with FileLock(str(entry / ".prepare.lock"), timeout=timeout if timeout is not None else -1):
+        remaining_wall_seconds()
+        if index.is_file():
+            try:
+                reference = json.loads(index.read_bytes())
+                if Path(reference["root"]).resolve().parent != entry:
+                    raise ValueError("cached dataset belongs to another entry")
+                validate_prepared_data(reference, verify_audio=True)
+                pending.unlink(missing_ok=True)
+                return reference, True
+            except (ValueError, OSError, KeyError, TypeError):
+                # Existing HPO runs may still hold the old generation's path.
+                pass
+        generation = pending.read_text(encoding="ascii") if pending.exists() else ""
+        if len(generation) != 32 or any(c not in "0123456789abcdef" for c in generation):
+            generation = uuid4().hex
+        output = entry / generation
+        reference = None
+        if output.exists():
+            try:
+                reference = prepared_data_reference(output, verify_audio=True)
+            except (ValueError, OSError, KeyError, TypeError):
+                output = entry / uuid4().hex
+        recovered = reference is not None
+        if not recovered:
+            pending.write_text(output.name, encoding="ascii")
+            reference = prepare_audio(source, output, options, inventory=inventory)
+        temporary = entry / ".published.tmp"
+        temporary.write_text(json.dumps(reference), encoding="utf-8")
+        temporary.replace(index)
+        pending.unlink()
+        return reference, recovered
+
+
 class PrepareAudioProcessor:
     operation_name = "prepare_speaker_dataset"
     advisor_allowed = False
@@ -391,11 +472,13 @@ class PrepareAudioProcessor:
         )
 
     def execute(self, dataset, parameters):
-        prepared = prepare_audio(
-            dataset.source_uri,
-            parameters["_output_uri"],
-            {k: v for k, v in parameters.items() if not k.startswith("_")},
-        )
+        options = PreparationOptions.from_dict({k: v for k, v in parameters.items() if not k.startswith("_")})
+        cache = parameters.get("_preparation_cache")
+        if cache:
+            prepared, reused = cached_preparation(dataset.source_uri, cache, options)
+        else:
+            prepared = prepare_audio(dataset.source_uri, parameters["_output_uri"], options)
+            reused = False
         return DataOperationResult(
             status="success",
             operation=self.operation_name,
@@ -409,20 +492,81 @@ class PrepareAudioProcessor:
                     ),
                 }
             ],
-            details={"prepared_data": prepared},
+            details={"prepared_data": prepared, "cache_reused": reused},
         )
+
+
+def _validate_frozen_splits(root, protocol):
+    inventory = {row["utterance"]: row for row in protocol["audio"]}
+    if not inventory or len(inventory) != len(protocol["audio"]):
+        raise ValueError("prepared data requires a nonempty unique audio inventory")
+    seen, speakers, roles = set(), {}, {}
+    for role in ("train", "dev", "hpo_validation", "final_test"):
+        members, identities = set(), set()
+        with (root / f"{role}.csv").open(encoding="utf-8", newline="") as stream:
+            for row in csv.DictReader(stream):
+                utterance = row["ID"] + ".wav"
+                item = inventory.get(utterance)
+                if (item is None or row["wav"] != "$data_root/wav/" + utterance
+                        or item["speaker"] != row["spk_id"] or utterance.split("/")[0] != row["spk_id"]):
+                    raise ValueError(f"prepared {role} CSV conflicts with the audio inventory")
+                if utterance in seen:
+                    raise ValueError("prepared split manifests contain a repeated recording")
+                members.add(utterance)
+                seen.add(utterance)
+                identities.add(row["spk_id"])
+        if not members or protocol["splits"][role] != {"speakers": len(identities), "samples": len(members)}:
+            raise ValueError(f"prepared {role} CSV conflicts with split counts")
+        roles[role], speakers[role] = members, identities
+    if seen != inventory.keys():
+        raise ValueError("prepared split manifests omit inventoried recordings")
+    if (not speakers["dev"] <= speakers["train"]
+            or speakers["train"] & (speakers["hpo_validation"] | speakers["final_test"])
+            or speakers["hpo_validation"] & speakers["final_test"]):
+        raise ValueError("prepared training and held-out speaker assignments conflict")
+    for role, name in (("hpo_validation", "validation_pairs.txt"), ("final_test", "final_test_pairs.txt")):
+        labels = set()
+        with (root / name).open(encoding="utf-8") as stream:
+            for line in stream:
+                label, left, right = line.split()
+                if (left not in roles[role] or right not in roles[role] or left == right
+                        or label != str(int(inventory[left]["speaker"] == inventory[right]["speaker"]))):
+                    raise ValueError(f"{name} contains a pair outside its frozen role or an incorrect label")
+                labels.add(label)
+        if labels != {"0", "1"}:
+            raise ValueError(f"{name} needs genuine and impostor pairs")
+    excluded = set()
+    with (root / "training_exclusion_pairs.txt").open(encoding="utf-8") as stream:
+        for line in stream:
+            _, left, right = line.split()
+            excluded.update((left.split("/")[0], right.split("/")[0]))
+    if not (speakers["hpo_validation"] | speakers["final_test"]) <= excluded or excluded & speakers["train"]:
+        raise ValueError("prepared training exclusions conflict with frozen speaker assignments")
 
 
 def validate_prepared_data(prepared, *, verify_audio=False):
     """Verify the published protocol before consuming its split assignments."""
     root = Path(prepared["root"]).resolve()
     path = root / "prepared_protocol.json"
-    if sha256(path.read_bytes()).hexdigest() != prepared["protocol_sha256"]:
+    contents = path.read_bytes()
+    if sha256(contents).hexdigest() != prepared["protocol_sha256"]:
         raise ValueError("prepared data protocol changed")
-    protocol = json.loads(path.read_text(encoding="utf-8"))
+    protocol = json.loads(contents)
     if protocol.get("schema_version") != 1:
         raise ValueError("unsupported prepared data protocol")
-    for name, expected in protocol["files"].items():
+    expected_fields = {
+        "sample_rate": protocol["options"]["sample_rate"],
+        "training_speaker_count": protocol["splits"]["train"]["speakers"],
+        "rejected_count": len(protocol.get("rejected", [])),
+    }
+    if any(k in prepared and prepared[k] != v for k, v in expected_fields.items()):
+        raise ValueError("prepared data reference conflicts with frozen protocol")
+    required = {"train.csv", "dev.csv", "hpo_validation.csv", "final_test.csv",
+                "validation_pairs.txt", "final_test_pairs.txt", "training_exclusion_pairs.txt"}
+    files = protocol.get("files")
+    if not isinstance(files, dict) or not required.issubset(files):
+        raise ValueError("prepared data protocol lacks required manifest hashes")
+    for name, expected in files.items():
         target = (root / name).resolve()
         if (
             not target.is_relative_to(root)
@@ -430,7 +574,9 @@ def validate_prepared_data(prepared, *, verify_audio=False):
         ):
             raise ValueError(f"prepared data manifest changed: {name}")
     if verify_audio:
+        _validate_frozen_splits(root, protocol)
         for row in protocol["audio"]:
+            remaining_wall_seconds()
             target = (root / "wav" / row["utterance"]).resolve()
             if (
                 not target.is_relative_to(root)
@@ -440,7 +586,7 @@ def validate_prepared_data(prepared, *, verify_audio=False):
     return protocol
 
 
-def prepared_data_reference(root):
+def prepared_data_reference(root, *, verify_audio=False):
     """Adopt an existing prepared directory while retaining its frozen splits."""
     root = Path(root).resolve()
     path = root / "prepared_protocol.json"
@@ -452,7 +598,7 @@ def prepared_data_reference(root):
         "training_speaker_count": protocol["splits"]["train"]["speakers"],
         "rejected_count": len(protocol.get("rejected", [])),
     }
-    validate_prepared_data(reference)
+    validate_prepared_data(reference, verify_audio=verify_audio)
     return reference
 
 

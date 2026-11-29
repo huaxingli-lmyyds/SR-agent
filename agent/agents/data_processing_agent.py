@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+from hashlib import sha256
+import json
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
+from filelock import FileLock
+from agent.core.deadlines import remaining_wall_seconds
 
-from agent.agents.base_agent import LangGraphAgent
+from agent.agents.base_agent import LangGraphAgent, exclusive_run
 from agent.agents.communication import AgentTaskRequest, AgentTaskResult
 from agent.data_processing.handoff import build_data_handoff
 from agent.data_processing.feedback import normalize_feedback
@@ -65,6 +69,7 @@ class DataProcessingAgent(LangGraphAgent):
             tags=["data_processing", "langgraph"],
         )
 
+    @exclusive_run
     def run_workflow(self, request: AgentTaskRequest) -> AgentTaskResult:
         started_at = datetime.now()
         config = ConfigParser(self.config_path).load_config(
@@ -80,9 +85,19 @@ class DataProcessingAgent(LangGraphAgent):
         output = resolve_config_value_path(
             config.get("save_folder") or config.get("output_folder")
         )
-        experiment_id = request.experiment_ids.get(
-            "data_processing"
-        ) or self.tracker.create_data_processing_experiment(
+        existing_id = request.experiment_ids.get("data_processing")
+        if existing_id is not None:
+            if not isinstance(existing_id, str) or not existing_id or any(
+                not (c.isalnum() or c in "_-") for c in existing_id
+            ):
+                raise ValueError("invalid data_processing experiment ID")
+            record = self.tracker.get_experiment(existing_id)
+            if (record is None or record.get("experiment_type") != "data_processing"
+                    or record.get("experiment_id") != existing_id
+                    or resolve_data_path(record["task"]["dataset"]) != Path(data_folder)
+                    or (self.experiments_dir / existing_id).resolve().parent != self.experiments_dir):
+                raise ValueError("data_processing experiment does not belong to this dataset and store")
+        experiment_id = existing_id or self.tracker.create_data_processing_experiment(
             config_path=self.config_path,
             data_folder=data_folder,
             output_folder=str(output) if output else None,
@@ -104,7 +119,14 @@ class DataProcessingAgent(LangGraphAgent):
             / "dataset_versions"
             / "dataset_version.json"
         )
+        timeout = remaining_wall_seconds()
+        with FileLock(str(version_path.parent.parent / ".processing.lock"),
+                      timeout=timeout if timeout is not None else -1):
+            return self._process_experiment(request, config, data_folder, started_at, experiment_id, version_path)
+
+    def _process_experiment(self, request, config, data_folder, started_at, experiment_id, version_path):
         workflow = DataProcessingWorkflow(
+            preparation_cache=self.experiments_dir / "_prepared_cache",
             strategy_advisor=self._planning_advice
             if self.enable_llm_advisor
             else None,
@@ -147,11 +169,56 @@ class DataProcessingAgent(LangGraphAgent):
             quality_policy = dict(quality_policy)
             quality_policy.setdefault("expected_sample_rates", [options.sample_rate])
         feedback = normalize_feedback(request.context.get("hpo_feedback"), data_folder)
+        inputs = {
+            "dataset_uri": data_folder,
+            "dataset_type": request.context.get("dataset_type", "auto"),
+            "task_type": self.task_type,
+            "target_goal": request.context.get("target_goal") or request.objective,
+            "output_path": str(version_path),
+            "requested_operations": requested_operations,
+            "quality_policy": quality_policy,
+            "hpo_feedback": request.context.get("hpo_feedback"),
+            "consultation_mode": context_processing.get(
+                "consultation_mode", processing_config.get("consultation_mode", "always")),
+            "training_exclusion_pairs": (request.context.get("runtime_options") or {}).get("training_exclusion_pairs"),
+        }
+        identity = {**inputs, "advisor": self.model_name if self.enable_llm_advisor else None,
+                    "temperature": self.temperature if self.enable_llm_advisor else None}
+        exclusions = inputs["training_exclusion_pairs"]
+        if (Path(data_folder) / "prepared_protocol.json").is_file():
+            exclusions = Path(data_folder) / "training_exclusion_pairs.txt"
+        if self.task_type == "speaker_verification" and exclusions:
+            identity["training_exclusion_sha256"] = sha256(Path(exclusions).expanduser().read_bytes()).hexdigest()
+        signature = sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+        record = self.tracker.get_experiment(experiment_id)
+        lifecycle = record["extensions"].get("data_lifecycle") or {}
+        previous = record["extensions"].get("data_processing", {}).get("input_signature")
+        if previous and previous != signature:
+            raise ValueError("data preparation inputs changed; use a new data experiment")
+        if version_path.exists() or record["status"] == "success":
+            if not previous:
+                raise ValueError("existing data version lacks a saved request signature; use a new data experiment")
+            from agent.data_processing.service import load_published_version
+            published = load_published_version(version_path, lifecycle.get("version_sha256"))
+            if record["status"] != "success":
+                self.tracker.update_data_processing_experiment(experiment_id, status="success", extensions={
+                    "data_lifecycle": {"dataset_version_path": str(version_path),
+                                       "version_sha256": sha256(version_path.read_bytes()).hexdigest(),
+                                       "publication_recovered": True}})
+            advice = lifecycle.get("llm_advice") or {}
+            return AgentTaskResult(status="success", request_id=request.request_id,
+                summary={"data_handoff": build_data_handoff(published, experiment_id),
+                         "data_decision": lifecycle.get("decision"), "feedback_status": feedback["status"],
+                         "reused_publication": True},
+                metrics={"data_quality": published.get("quality_metrics") or {}},
+                artifacts=record.get("artifacts") or [{"type": "dataset_version", "path": str(version_path)}],
+                recommendations=[advice] if advice else [], experiment_ids={"data_processing": experiment_id})
         self.tracker.update_data_processing_experiment(
             str(experiment_id),
             status="running",
             extensions={
                 "data_processing": {
+                    "input_signature": signature,
                     "objective": request.objective,
                     "workflow": "langgraph",
                     "hpo_feedback": feedback,
@@ -161,24 +228,8 @@ class DataProcessingAgent(LangGraphAgent):
             },
         )
         try:
-            state = workflow.run(
-                {
-                    "dataset_uri": data_folder,
-                    "dataset_type": request.context.get("dataset_type", "auto"),
-                    "task_type": self.task_type,
-                    "target_goal": request.context.get("target_goal")
-                    or request.objective,
-                    "output_path": str(version_path),
-                    "requested_operations": requested_operations,
-                    "quality_policy": quality_policy,
-                    "hpo_feedback": request.context.get("hpo_feedback"),
-                    "consultation_mode": context_processing.get(
-                        "consultation_mode", processing_config.get("consultation_mode", "always")),
-                    "training_exclusion_pairs": (
-                        request.context.get("runtime_options") or {}
-                    ).get("training_exclusion_pairs"),
-                }
-            )
+            with self._account_advisor_calls(version_path.parent.parent / "advisor_costs.json"):
+                state = workflow.run(inputs)
         except Exception as exc:
             self.tracker.update_data_processing_experiment(
                 str(experiment_id), status="failed",
@@ -237,6 +288,7 @@ class DataProcessingAgent(LangGraphAgent):
                         if key not in {"file_hashes", "quality_metrics", "quality_policy", "operations"}
                     },
                     "dataset_version_path": str(version_path),
+                    "version_sha256": sha256(version_path.read_bytes()).hexdigest(),
                     "file_hash_count": len(published.get("file_hashes") or {}),
                     "llm_advice": advice,
                     "decision": state.get("decision"),

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from typing import Any
-from uuid import uuid4
+
+from agent.utils.atomic_json import write_json_atomic as _write_json_atomic
 
 from .contracts import (
     HPOStudy,
@@ -125,17 +124,3 @@ def trial_from_dict(data: dict[str, Any]) -> Trial:
         created_at=data.get("created_at", ""),
         updated_at=data.get("updated_at", ""),
     )
-
-
-def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(value, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        temporary.replace(path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()

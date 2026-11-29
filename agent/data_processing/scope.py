@@ -3,7 +3,7 @@
 from hashlib import sha256
 from pathlib import Path
 
-from recipes.voxceleb.verification_compat import parse_verification_pair
+from recipes.voxceleb.speaker_inventory import excluded_speaker_ids
 
 from .contracts import DatasetSpec
 
@@ -14,15 +14,7 @@ def bind_evaluation_scope(
     if dataset.task_type != "speaker_verification" or not exclusion_pairs:
         return
     protocol = Path(exclusion_pairs).expanduser().resolve()
-    speakers = set()
-    for index, line in enumerate(
-        protocol.read_text(encoding="utf-8").splitlines(), 1
-    ):
-        pair = parse_verification_pair(
-            line, source=str(protocol), line_number=index
-        )
-        if pair is not None:
-            speakers.update(path.split("/")[0] for path in pair[1:])
+    speakers = excluded_speaker_ids(protocol)
     source = Path(dataset.source_uri)
     speech = source / "wav" if (source / "wav").is_dir() else source
     dataset.metadata.update(

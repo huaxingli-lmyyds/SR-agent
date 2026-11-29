@@ -213,21 +213,22 @@ def test_training_reuses_valid_augmentation_annotations(tmp_path) -> None:
         )
         annotations[kind] = str(path)
 
-    distributed = SimpleNamespace(
-        run_on_main=lambda function: calls.append(function)
-    )
+    def run_on_main(function):
+        calls.append(function)
+        function()
+    distributed = SimpleNamespace(run_on_main=run_on_main)
     sb = SimpleNamespace(utils=SimpleNamespace(distributed=distributed))
     _prepare_augmentation_inputs(
         sb,
         {
             "noise_annotation": annotations["noise"],
             "rir_annotation": annotations["rir"],
-            "prepare_noise_data": lambda: None,
-            "prepare_rir_data": lambda: None,
+            "prepare_noise_data": lambda: pytest.fail("regenerated cached noise"),
+            "prepare_rir_data": lambda: pytest.fail("regenerated cached RIR"),
         },
     )
 
-    assert calls == []
+    assert len(calls) == 2
 
 def test_voxceleb_recipe_entrypoints_use_package_imports() -> None:
     project_root = Path(__file__).parents[2]
@@ -287,7 +288,6 @@ def test_hpo_evaluation_uses_explicit_score_norm_mode() -> None:
         "normalization_mode = verification_module.score_norm_mode(params)"
         in runner_source
     )
-    assert "splits = _evaluation_splits(normalization_mode)" in runner_source
     assert 'splits = ["train", "dev", "test"]' not in runner_source
     assert 'if "score_norm" in params:' not in recipe_source
     assert 'if "score_norm" in params:' not in runner_source

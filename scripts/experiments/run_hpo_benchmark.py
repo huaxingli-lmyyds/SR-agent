@@ -317,6 +317,8 @@ def read_pairs(path):
                 )
             parts[index] = item
             speakers.add(item.split("/")[0])
+        if int(parts[0]) != int(parts[1].split("/", 1)[0] == parts[2].split("/", 1)[0]):
+            raise ValueError(f"verification label conflicts with speaker identities at {path}:{number}")
         rows.append(" ".join(parts))
         labels.add(parts[0])
     if labels != {"0", "1"}:
@@ -1281,6 +1283,13 @@ def evaluate_test(plan, output):
         eid = tracker.create_hpo_experiment(
             config_path=inputs["paths"]["train"],
             data_folder=plan["data_folder"],
+            execution={
+                "heldout_checkpoint": winner["checkpoint"],
+                "validation_pairs_path": plan["frozen_inputs"]["validation_pairs"],
+                "validation_pairs_sha256": plan["input_sha256"]["validation_pairs"],
+                "training_exclusion_pairs_path": plan["training_exclusions"],
+                "training_exclusion_pairs_sha256": plan["training_exclusions_sha256"],
+            },
             task={
                 "type": "speaker_verification",
                 "dataset": plan["data_folder"],

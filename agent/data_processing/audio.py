@@ -5,10 +5,13 @@ from __future__ import annotations
 import csv
 import json
 import re
+import tempfile
 from collections import Counter, defaultdict
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
+from uuid import uuid4
+from agent.core.deadlines import remaining_wall_seconds
 
 from .contracts import (
     DataIssue,
@@ -48,6 +51,7 @@ class AudioDataProfiler:
         ]
         infos, unreadable = [], []
         for path in probes:
+            remaining_wall_seconds()
             try:
                 import soundfile as sf
 
@@ -529,9 +533,10 @@ class _AudioSubsetProcessor:
 
     def _selection_path(self, parameters: Dict[str, Any]) -> Path:
         output = Path(str(parameters["_output_uri"])).resolve()
-        return output.parent / ".preview-cache" / (
-            f"{output.name}.selection.jsonl"
-        )
+        token = parameters.setdefault("_selection_id", uuid4().hex)
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise ValueError("invalid selection cache identifier")
+        return output.parent / ".preview-cache" / f"{output.name}.{token}.selection.jsonl"
 
     def discard_preview(self, parameters: Dict[str, Any]) -> None:
         """Release a selection when the controller rejects its impact."""
@@ -555,9 +560,10 @@ class _AudioSubsetProcessor:
                 if not self._accept(path, parameters):
                     continue
                 relative = self._relative_path(source, path)
-                stream.write(json.dumps(relative.as_posix()) + "\n")
+                stat = path.stat()
+                stream.write(json.dumps([relative.as_posix(), stat.st_size, stat.st_mtime_ns]) + "\n")
                 selected += 1
-                estimated += path.stat().st_size
+                estimated += stat.st_size
         return {
             "scanned_samples": scanned,
             "selected_samples": selected,
@@ -570,14 +576,20 @@ class _AudioSubsetProcessor:
     ) -> tuple[Path, Dict[str, Any], bool]:
         source = str(Path(dataset.source_uri).resolve())
         cache_path = self._selection_path(parameters)
-        cached_source = parameters.get("_selection_source_uri")
+        criteria = json.dumps([source, self.operation_name, {
+            k: v for k, v in parameters.items() if not k.startswith("_")
+        }], sort_keys=True)
         stats = parameters.get("_selection_stats")
-        if cache_path.exists() and cached_source == source and isinstance(
+        if cache_path.exists() and parameters.get("_selection_criteria") == criteria and isinstance(
             stats, dict
         ):
             return cache_path, stats, True
-        stats = self._scan_selection(dataset, parameters, cache_path)
-        parameters["_selection_source_uri"] = source
+        try:
+            stats = self._scan_selection(dataset, parameters, cache_path)
+        except BaseException:
+            cache_path.unlink(missing_ok=True)
+            raise
+        parameters["_selection_criteria"] = criteria
         parameters["_selection_stats"] = stats
         return cache_path, stats, False
 
@@ -587,9 +599,13 @@ class _AudioSubsetProcessor:
         root = source.parent if source.is_file() else source
         with cache_path.open("r", encoding="utf-8") as stream:
             for line in stream:
-                relative = Path(json.loads(line))
+                relative, size, mtime = json.loads(line)
+                remaining_wall_seconds()
                 candidate = (root / relative).resolve()
                 candidate.relative_to(root)
+                stat = candidate.stat()
+                if (size, mtime) != (stat.st_size, stat.st_mtime_ns):
+                    raise ValueError("source audio changed after selection preview")
                 yield candidate
 
     def preview(
@@ -623,34 +639,38 @@ class _AudioSubsetProcessor:
         self.validate(dataset, parameters)
         source, output = _safe_output(dataset, parameters)
         cache_path, stats, reused = self._selection(dataset, parameters)
-        output.mkdir(parents=True, exist_ok=True)
         mode = validate_materialization_mode(
             str(parameters.get("materialization_mode", "hardlink"))
         )
         materialization = {"hardlink": 0, "copy": 0, "generated": 1}
-        manifest = output / "manifest.csv"
         try:
-            with manifest.open(
-                "w", encoding="utf-8", newline=""
-            ) as stream:
-                writer = csv.DictWriter(
-                    stream, fieldnames=["speaker_id", "wav", "split"]
-                )
-                writer.writeheader()
-                for path in self._selected_paths(source, cache_path):
-                    relative = self._relative_path(source, path)
-                    destination = output / relative
-                    method = materialize_file(path, destination, mode)
-                    materialization[method] += 1
-                    writer.writerow(
-                        {
-                            "speaker_id": _speaker(source, path) or "unknown",
-                            "wav": relative.as_posix(),
-                            "split": _split(source, path) or "unspecified",
-                        }
-                    )
+            with tempfile.TemporaryDirectory(prefix=".subset-", dir=output.parent) as temp:
+                staging = Path(temp) / "dataset"
+                staging.mkdir()
+                with (staging / "manifest.csv").open("w", encoding="utf-8", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=["speaker_id", "wav", "split"])
+                    writer.writeheader()
+                    for path in self._selected_paths(source, cache_path):
+                        relative = self._relative_path(source, path)
+                        method = materialize_file(path, staging / relative, mode)
+                        materialization[method] += 1
+                        writer.writerow({"speaker_id": _speaker(source, path) or "unknown",
+                                         "wav": relative.as_posix(), "split": _split(source, path) or "unspecified"})
+                if materialization["copy"] + materialization["hardlink"] != stats["selected_samples"]:
+                    raise ValueError("materialized audio count differs from selection preview")
+                # A previous version may still be in use by a training process.
+                if output.exists():
+                    output = output.with_name(f"{output.name}-{uuid4().hex}")
+                try:
+                    staging.rename(output)
+                except OSError:
+                    if not output.exists():
+                        raise
+                    output = output.with_name(f"{output.name}-{uuid4().hex}")
+                    staging.rename(output)
         finally:
             cache_path.unlink(missing_ok=True)
+        manifest = output / "manifest.csv"
         scanned = int(stats["scanned_samples"])
         selected = int(stats["selected_samples"])
         return DataOperationResult(
@@ -766,9 +786,10 @@ class BuildDebugSubsetProcessor(_AudioSubsetProcessor):
                     continue
                 counts[speaker] += 1
                 relative = self._relative_path(source, path)
-                stream.write(json.dumps(relative.as_posix()) + "\n")
+                stat = path.stat()
+                stream.write(json.dumps([relative.as_posix(), stat.st_size, stat.st_mtime_ns]) + "\n")
                 selected += 1
-                estimated += path.stat().st_size
+                estimated += stat.st_size
         return {
             "scanned_samples": scanned,
             "selected_samples": selected,
@@ -1130,6 +1151,7 @@ def _iter_audio_files(
     import os
 
     for directory, subdirs, filenames in os.walk(source):
+        remaining_wall_seconds()
         subdirs.sort()
         for filename in sorted(filenames):
             path = Path(directory) / filename

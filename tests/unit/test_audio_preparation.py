@@ -1,4 +1,7 @@
 import csv
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 import shutil
@@ -8,7 +11,10 @@ import pytest
 import soundfile as sf
 
 from agent.data_processing.preparation import (
+    PreparationOptions,
+    cached_preparation,
     prepare_audio,
+    prepared_data_reference,
     validate_prepared_data,
 )
 from agent.data_processing.workflow import DataProcessingWorkflow
@@ -39,6 +45,52 @@ def raw_audio(root, speakers=8):
 def read_manifest(root, role):
     with (root / f"{role}.csv").open(newline="", encoding="utf-8") as stream:
         return list(csv.DictReader(stream))
+
+
+def test_concurrent_preparation_reuses_exact_inputs_and_replaces_damaged_generation(tmp_path):
+    source = raw_audio(tmp_path / "raw")
+    cache = tmp_path / "cache"
+    options = PreparationOptions(seed=7)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: cached_preparation(source, cache, options), range(2)))
+    first = results[0][0]
+    assert results[1][0] == first
+    assert sorted(reused for _, reused in results) == [False, True]
+
+    target = next((Path(first["root"]) / "wav").rglob("*.wav"))
+    target.write_bytes(b"corrupt")
+    repaired, reused = cached_preparation(source, cache, options)
+    assert not reused and repaired["root"] != first["root"]
+    assert repaired["protocol_sha256"] == first["protocol_sha256"]
+    assert target.read_bytes() == b"corrupt"
+    changed_seed, reused = cached_preparation(source, cache, PreparationOptions(seed=8))
+    assert not reused and changed_seed["root"] != repaired["root"]
+
+    path = next(source.rglob("*.wav"))
+    before = path.stat()
+    audio, rate = sf.read(path)
+    sf.write(path, -audio, rate)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_size == before.st_size
+    changed_audio, reused = cached_preparation(source, cache, options)
+    assert not reused and changed_audio["protocol_sha256"] != repaired["protocol_sha256"]
+
+
+def test_recover_published_audio_after_interrupted_cache_index(tmp_path, monkeypatch):
+    source = raw_audio(tmp_path / "raw")
+    cache = tmp_path / "cache"
+    replace = Path.replace
+    def interrupt(path, destination):
+        if destination.name == "published.json":
+            raise KeyboardInterrupt()
+        return replace(path, destination)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            cached_preparation(source, cache, PreparationOptions())
+    recovered, reused = cached_preparation(source, cache, PreparationOptions())
+    assert reused and len(list(cache.rglob("prepared_protocol.json"))) == 1
+    assert Path(recovered["root"]).is_dir()
 
 
 def test_raw_audio_becomes_portable_reproducible_leak_free_protocol(tmp_path):
@@ -134,6 +186,30 @@ def test_raw_preparation_reaches_published_quality_gate(tmp_path):
                 ],
             }
         )
+
+
+def test_adoption_rejects_an_unsigned_training_manifest(tmp_path):
+    root = tmp_path / "prepared"
+    prepare_audio(raw_audio(tmp_path / "raw"), root)
+    path = root / "prepared_protocol.json"
+    protocol = json.loads(path.read_bytes())
+    del protocol["files"]["train.csv"]
+    path.write_text(json.dumps(protocol), encoding="utf-8")
+    with pytest.raises(ValueError, match="required manifest hashes"):
+        prepared_data_reference(root)
+
+
+def test_adoption_rejects_self_consistent_hashes_for_cross_split_pairs(tmp_path):
+    root = tmp_path / "prepared"
+    prepare_audio(raw_audio(tmp_path / "raw"), root)
+    validation = root / "validation_pairs.txt"
+    validation.write_bytes((root / "final_test_pairs.txt").read_bytes())
+    path = root / "prepared_protocol.json"
+    protocol = json.loads(path.read_bytes())
+    protocol["files"][validation.name] = sha256(validation.read_bytes()).hexdigest()
+    path.write_text(json.dumps(protocol), encoding="utf-8")
+    with pytest.raises(ValueError, match="outside its frozen role"):
+        validate_prepared_data(prepared_data_reference(root), verify_audio=True)
 
 
 def test_advisor_cannot_break_frozen_preparation_or_reuse_stale_feedback(

@@ -28,6 +28,7 @@ split_ratio:
 - 10
 # Ratio is per-speaker session counts; single-session speakers stay in train.
 split_unit: session
+data_prep_seed: 0
 # Stabilize classification dev/checkpoint selection across epochs.
 validation_crop: center
 skip_prep: false

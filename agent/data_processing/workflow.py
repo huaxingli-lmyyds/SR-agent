@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, TypedDict
+from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 
@@ -15,6 +16,9 @@ from .service import (
     execute_plan,
     infer_dataset_spec,
     profile_dataset,
+    profile_from_dict,
+    plan_from_dict,
+    result_from_dict,
     publish_dataset_version,
 )
 
@@ -81,13 +85,10 @@ class DataProcessingWorkflow:
         self,
         *,
         strategy_advisor: Optional[DataStrategyAdvisor] = None,
+        preparation_cache: Optional[Path] = None,
     ) -> None:
         self.strategy_advisor = strategy_advisor
-        self._dataset = None
-        self._profile = None
-        self._policy = QualityPolicy()
-        self._plan = None
-        self._results = []
+        self.preparation_cache = preparation_cache
         self.graph = self._build_graph()
 
     def _build_graph(self):
@@ -116,27 +117,26 @@ class DataProcessingWorkflow:
         return self.graph.invoke(state)
 
     def _inspect(self, state: DataProcessingGraphState) -> Dict[str, Any]:
-        self._dataset = infer_dataset_spec(
+        dataset = infer_dataset_spec(
             state["dataset_uri"],
             dataset_type=state.get("dataset_type", "auto"),
             task_type=state.get("task_type", "generic"),
         )
-        self._policy = QualityPolicy.for_task(
-            self._dataset.task_type, state.get("quality_policy")
+        policy = QualityPolicy.for_task(
+            dataset.task_type, state.get("quality_policy")
         )
         exclusion_pairs = state.get("training_exclusion_pairs")
-        protocol = Path(self._dataset.source_uri) / "prepared_protocol.json"
+        protocol = Path(dataset.source_uri) / "prepared_protocol.json"
         if protocol.is_file():
             from .preparation import prepared_data_reference
 
-            prepared = prepared_data_reference(self._dataset.source_uri)
-            self._dataset.metadata["prepared_data"] = prepared
+            prepared = prepared_data_reference(dataset.source_uri)
+            dataset.metadata["prepared_data"] = prepared
             exclusion_pairs = str(protocol.parent / "training_exclusion_pairs.txt")
             if "expected_sample_rates" not in (state.get("quality_policy") or {}):
-                self._policy.expected_sample_rates = [prepared["sample_rate"]]
-        bind_evaluation_scope(self._dataset, exclusion_pairs)
-        self._profile = profile_dataset(self._dataset, self._policy)
-        return {"profile": self._profile.to_dict(),
+                policy.expected_sample_rates = [prepared["sample_rate"]]
+        bind_evaluation_scope(dataset, exclusion_pairs)
+        return {"profile": profile_dataset(dataset, policy).to_dict(), "quality_policy": policy.to_dict(),
                 "hpo_feedback": normalize_feedback(state.get("hpo_feedback"), state["dataset_uri"])}
 
     def _advise(self, state: DataProcessingGraphState) -> Dict[str, Any]:
@@ -156,41 +156,42 @@ class DataProcessingWorkflow:
 
     def _build_plan(self, state: DataProcessingGraphState) -> Dict[str, Any]:
         requested = _requested_operations(state)
-        self._plan = build_processing_plan(
-            self._profile,
+        plan = build_processing_plan(
+            profile_from_dict(state["profile"]),
             state.get("target_goal", ""),
             requested,
-            self._policy,
+            QualityPolicy.from_dict(state["quality_policy"]),
         )
-        return {"plan": self._plan.to_dict()}
+        return {"plan": plan.to_dict()}
 
     def _execute(self, state: DataProcessingGraphState) -> Dict[str, Any]:
-        output_root = Path(state["output_path"]).parent / "processed"
-        self._results = execute_plan(
-            self._plan,
+        output_root = Path(state["output_path"]).parent / "processed" / uuid4().hex
+        results = execute_plan(
+            plan_from_dict(state["plan"]),
             output_root=output_root,
-            initial_profile=self._profile,
+            initial_profile=profile_from_dict(state["profile"]),
+            preparation_cache=self.preparation_cache,
         )
         route = (
             "fail"
-            if not self._results
-            or any(item.status == "failed" for item in self._results)
+            if not results
+            or any(item.status == "failed" for item in results)
             else "publish"
         )
         error = next(
-            (item.error for item in self._results if item.status == "failed"),
+            (item.error for item in results if item.status == "failed"),
             None,
         )
         return {
-            "results": [item.to_dict() for item in self._results],
+            "results": [item.to_dict() for item in results],
             "route": route,
             "error": error,
         }
 
     def _publish(self, state: DataProcessingGraphState) -> Dict[str, Any]:
         version = publish_dataset_version(
-            self._dataset,
-            self._results,
+            plan_from_dict(state["plan"]).dataset,
+            [result_from_dict(item) for item in state["results"]],
             Path(state["output_path"]),
         )
         return {

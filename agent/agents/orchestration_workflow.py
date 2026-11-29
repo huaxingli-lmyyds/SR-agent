@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from agent.core.deadlines import workflow_window
 
 from .communication import AgentTaskRequest
 from .coordination import AgentRegistry, CompletionPolicy, TaskDispatcher, TaskExecutionRecord
@@ -13,6 +14,14 @@ from .coordination import AgentRegistry, CompletionPolicy, TaskDispatcher, TaskE
 
 RequestFactory = Callable[[Dict[str, Any], Dict[str, Any]], AgentTaskRequest]
 CoordinationAdvisor = Callable[[List[Dict[str, Any]], Dict[str, Any]], Dict[str, Any]]
+
+
+def _dependencies(registry, name, context):
+    required = registry.get(name).requires
+    if name == "hpo_agent" and context.get("resume_experiment_id"):
+        # The scheduler validates the persisted data protocol on resume.
+        return [item for item in required if item != "data_processing_agent"]
+    return required
 
 
 class OrchestrationGraphState(TypedDict, total=False):
@@ -44,6 +53,9 @@ class OrchestrationDecisionPolicy:
             for name in ordered:
                 if set(registry.get(name).requires) & selected:
                     selected.add(name)
+            for name in reversed(ordered):
+                if name in selected:
+                    selected.update(_dependencies(registry, name, context))
             return [name for name in ordered if name in selected]
         return self.order(registry)
 
@@ -84,26 +96,15 @@ class OrchestrationWorkflow:
         graph.add_edge("complete", END)
         return graph.compile()
 
-    def run(self, context: Dict[str, Any], budget: Dict[str, Any]) -> OrchestrationGraphState:
+    def run(self, context: Dict[str, Any], budget: Dict[str, Any], *, started_at=None) -> OrchestrationGraphState:
         self.registry.ordered()  # Reject invalid graphs before advice or dispatch.
-        return self.graph.invoke(
-            {
-                "context": context,
-                "budget": budget,
-                "records": [],
-                "latest_results": {},
-            },
-            config={"recursion_limit": max(25, 2 * len(self.registry.describe()) + 5)},
-        )
+        with workflow_window(budget, context, started_at=started_at):
+            return self.graph.invoke(
+                {"context": context, "budget": budget, "records": [], "latest_results": {}},
+                config={"recursion_limit": max(25, 2 * len(self.registry.describe()) + 5)},
+            )
 
     def _plan(self, state: OrchestrationGraphState) -> Dict[str, Any]:
-        descriptions = self.registry.describe()
-        try:
-            advice = self.advisor(descriptions, state.get("context") or {}) if self.advisor else {}
-            if not isinstance(advice, dict):
-                raise ValueError("coordination advisor must return an object")
-        except Exception as exc:
-            advice = {"advice_error": f"{type(exc).__name__}: {exc}"}
         context = state.get("context") or {}
         context_order = getattr(self.decision_policy, "order_for_context", None)
         pending_agents = (
@@ -111,10 +112,38 @@ class OrchestrationWorkflow:
             if callable(context_order)
             else self.decision_policy.order(self.registry)
         )
-        return {
-            "pending_agents": pending_agents,
-            "advice": dict(advice or {}),
-        }
+        if not self.advisor:
+            return {"pending_agents": pending_agents, "advice": {}}
+        dependencies = {name: set(_dependencies(self.registry, name, context)) for name in pending_agents}
+        if {"hpo_agent", "data_processing_agent"} <= dependencies.keys() and not context.get("resume_experiment_id"):
+            dependencies["hpo_agent"].add("data_processing_agent")
+        # A topological order is unique precisely when every adjacent pair has an edge.
+        has_choice = any(a not in dependencies[b] for a, b in zip(pending_agents, pending_agents[1:]))
+        if not has_choice or type(self.decision_policy) is not OrchestrationDecisionPolicy:
+            return {"pending_agents": pending_agents, "advice": {"status": "no_scheduling_choice"}}
+        plan_context = {**context, "default_order": pending_agents,
+                        "dependencies": {k: sorted(v) for k, v in dependencies.items()}}
+        try:
+            advice = self.advisor(self.registry.describe(), plan_context)
+            if not isinstance(advice, dict):
+                raise ValueError("coordination advisor must return an object")
+            proposed = advice.get("suggested_order", [])
+            status = "keep_order"
+            if not isinstance(proposed, list) or advice.get("advice_error"):
+                status = "rejected"
+            elif proposed and proposed != pending_agents:
+                if (not all(isinstance(name, str) for name in proposed)
+                        or sorted(proposed) != sorted(pending_agents)
+                        or not advice.get("diagnostics")
+                        or any(not dependencies[name].issubset(proposed[:idx]) for idx, name in enumerate(proposed))):
+                    status = "rejected"
+                else:
+                    pending_agents = list(proposed)
+                    status = "applied"
+            advice = {**advice, "status": status, "effective_order": pending_agents}
+        except Exception as exc:
+            advice = {"status": "rejected", "advice_error": str(exc), "effective_order": pending_agents}
+        return {"pending_agents": pending_agents, "advice": advice}
 
     @staticmethod
     def _select_agent(state: OrchestrationGraphState) -> Dict[str, Any]:
@@ -134,10 +163,7 @@ class OrchestrationWorkflow:
         request = self.request_factory(dict(state.get("context") or {}), dict(state.get("budget") or {}))
         request.action = action
         latest = dict(state.get("latest_results") or {})
-        dependencies = list(registration.requires)
-        # HPO owns validation of the saved data protocol when resuming a study.
-        if agent_type == "hpo_agent" and (state.get("context") or {}).get("resume_experiment_id"):
-            dependencies = [name for name in dependencies if name != "data_processing_agent"]
+        dependencies = _dependencies(self.registry, agent_type, state.get("context") or {})
         blocked = [name for name in dependencies if latest.get(name, {}).get("status") != "success"]
         if blocked:
             now = datetime.now().isoformat()
@@ -155,11 +181,11 @@ class OrchestrationWorkflow:
         latest[agent_type] = record.result
         context = dict(state.get("context") or {})
         context["previous_results"] = latest
-        if record.status == "success" and agent_type == "hpo_agent":
+        if record.status == "success" and agent_type in {"data_processing_agent", "hpo_agent"}:
             summary = record.result.get("summary") or {}
             if summary.get("data_handoff"):
                 context["data_handoff"] = summary["data_handoff"]
-            if summary.get("hpo_feedback"):
+            if agent_type == "hpo_agent" and summary.get("hpo_feedback"):
                 context["hpo_feedback"] = summary["hpo_feedback"]
         return {"records": records, "latest_results": latest, "context": context}
 

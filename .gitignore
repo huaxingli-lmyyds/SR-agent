@@ -209,3 +209,21 @@ Thumbs.db
 !/version_plan1.1/validation/final_source_manifest.json
 !/version_plan1.1/validation/loop_audit.json
 !/version_plan1.1/validation/verified_test_inventory.json
+
+# Local pytest run state
+/validation/pytest-cache/
+
+# Presentations and their local authoring workspaces
+*.ppt
+*.pptx
+*.pptx.inspect.ndjson
+/version_plan1.1/codex_ppt_*/
+/version_plan1.1/hpo_decision_ppt_*/
+/version_plan1.1/hpo_decision_map/
+/version_plan1.1/hpo_flowcharts/
+/version_plan1.1/决策机制论文图/
+/version_plan1.1/声纹识别多智能体系统运行逻辑/
+/version_plan1.1/声纹识别超参数智能体决策机制/
+/version_plan1.1/超参数智能体决策空间_科研图解/
+/version_plan1.1/超参数智能体搜索全流程/
+/version_plan1.1/超参数智能体搜索工具与反馈/

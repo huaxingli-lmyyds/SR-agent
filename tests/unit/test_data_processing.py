@@ -423,6 +423,43 @@ def test_hash_dataset_stops_at_limit(tmp_path) -> None:
     assert complete is False
 
 
+def test_interleaved_subset_previews_publish_independent_complete_versions(tmp_path):
+    from agent.data_processing.audio import BuildDebugSubsetProcessor
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for name in ("a", "b", "c"):
+        (raw / f"{name}.wav").write_bytes(name.encode())
+    dataset = infer_dataset_spec(str(raw), dataset_type="audio")
+    processor = BuildDebugSubsetProcessor()
+    large = {"_output_uri": str(tmp_path / "derived"), "max_samples": 2}
+    small = {**large, "max_samples": 1}
+    processor.preview(dataset, large)
+    processor.preview(dataset, small)
+    versions = [processor.execute(dataset, p) for p in (large, small)]
+    assert versions[0].output_dataset_uri != versions[1].output_dataset_uri
+    for version, count in zip(versions, (2, 1)):
+        assert version.details["selection_reused"]
+        assert len(list(Path(version.output_dataset_uri).rglob("*.wav"))) == version.after_metrics["audio_file_count"] == count
+    assert not list(tmp_path.rglob("*.selection.jsonl"))
+
+
+def test_subset_rejects_changed_input_without_publishing_partial_data(tmp_path):
+    from agent.data_processing.audio import BuildDebugSubsetProcessor
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    source = raw / "a.wav"
+    source.write_bytes(b"a")
+    dataset = infer_dataset_spec(str(raw), dataset_type="audio")
+    processor = BuildDebugSubsetProcessor()
+    output = tmp_path / "result"
+    params = {"_output_uri": str(output)}
+    processor.preview(dataset, params)
+    source.write_bytes(b"new contents")
+    with pytest.raises(ValueError, match="changed after selection"):
+        processor.execute(dataset, params)
+    assert not output.exists() and not list(tmp_path.rglob("*.selection.jsonl"))
+
+
 def test_hardlink_materialization_preserves_source_on_manifest_rewrite(
     tmp_path,
 ) -> None:

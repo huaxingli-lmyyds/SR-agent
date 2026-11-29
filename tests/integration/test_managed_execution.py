@@ -19,7 +19,7 @@ def test_process_batch_and_confirmation_are_budgeted_and_resumable(tmp_path, min
         "data_folder": str(dataset_dir), "strategy": "grid_search", "controller_mode": "fixed",
         "search_space": {"parameters": [{"name": "lr", "parameter_type": "categorical", "choices": [.001, .002]}]},
         "budgets": [{"stage": "full", "epochs": 1, "data_fraction": 1.0}],
-        "runtime_options": {"managed_execution": True, "max_concurrent_trials": 2, "device": "cpu",
+        "runtime_options": {"managed_execution": True, "max_concurrent_trials": 2, "device": "cpu", "training_seed": 19,
             "confirmation_enabled": True, "verification_config": str(minimal_config),
             "validation_pairs": str(pairs), "training_exclusion_pairs": str(pairs)}},
         budget={"max_training_runs": 8, "max_total_training_runs": 8, "max_studies": 1})
@@ -33,6 +33,9 @@ def test_process_batch_and_confirmation_are_budgeted_and_resumable(tmp_path, min
     assert result.summary["best_parameters"]["lr"] == .001
     checkpoints = list((tmp_path / "experiments").rglob("fake.ckpt"))
     assert len(checkpoints) == 8
+    from collections import Counter
+    seeds_used = Counter(json.loads(p.read_text())["seed"] for p in checkpoints)
+    assert seeds_used == {19: 2, **{seed: 2 for seed in confirmation["seeds"]}}
     assert all(json.loads(p.read_text())["pid"] != os.getpid() for p in checkpoints)
     ledger = json.loads(next((tmp_path / "experiments" / "campaign_resources").glob("*.json")).read_text())
     if "stages" not in ledger:
@@ -53,6 +56,11 @@ def test_process_batch_and_confirmation_are_budgeted_and_resumable(tmp_path, min
         assert costs["training_seconds"] == pytest.approx(sum(r["seconds"] for r in rows if r["stage"] == "training"))
         assert costs["evaluation_seconds"] == pytest.approx(sum(r["seconds"] for r in rows if r["stage"] != "training"))
     search_id = result.experiment_ids["campaign"][0]
+    from agent.tools.evaluation_tools import _locked_hpo_checkpoint
+    winner = confirmation["confirmed_best"]
+    selected = service.load_trial(winner["experiment_id"], winner["trial_id"])
+    for eid in [search_id, *confirmation["studies"]]:
+        assert _locked_hpo_checkpoint(service.tracker, service.tracker.get_experiment(eid)) == selected.cost["evaluated_checkpoint"]
     resumed = agent.run_workflow(AgentTaskRequest(action=agent.action, objective="resume",
         context={"resume_experiment_id": search_id}))
     assert resumed.status == "success", resumed.to_dict()

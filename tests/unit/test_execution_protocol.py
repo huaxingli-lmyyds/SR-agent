@@ -1,7 +1,8 @@
 import json
 from types import SimpleNamespace
 import pytest
-from agent.hpo.confirmation import reserve, summarize
+from agent.hpo.confirmation import reserve, summarize, select_candidates
+from agent.hpo.campaign import CampaignPolicy
 from agent.hpo.contracts import Objective, OptimizationCampaign, TrialBudget
 from agent.hpo.execution_options import normalize_options, resume_options
 from agent.agents.hpo_preview import preview_plan
@@ -25,6 +26,30 @@ def test_confirmation_incomplete_never_ranks():
     complete = summarize(groups, [1], Objective("eer", "min"))
     assert complete["confirmed_best"]["mean"] == .2
     assert complete["groups"][0]["std"] is None
+    groups[0]["observations"][0]["metrics"] = {"eer": .2, "min_dcf": .45}
+    groups[0]["observations"].append({"status": "completed", "metric": .1, "seed": 2,
+                                     "trial_id": "t2", "metrics": {"eer": .1, "min_dcf": .25}})
+    summary = summarize(groups, [1, 2], Objective("eer", "min"))
+    assert summary["confirmed_best"]["metric_means"] == pytest.approx({"eer": .15, "min_dcf": .35})
+    del groups[0]["observations"][0]["metrics"]["min_dcf"]
+    assert "min_dcf" not in summarize(groups, [1, 2], Objective("eer", "min"))["confirmed_best"]["metric_means"]
+
+
+def test_no_boundary_consultation_when_all_remaining_runs_are_reserved():
+    campaign = OptimizationCampaign(Objective("eer", "min"), max_studies=3,
+        max_total_training_runs=8, study_summaries=[{"training_runs": 2, "improved": True}],
+        control_state={"confirmation": {"reserved_runs": 6}})
+    assert not CampaignPolicy().should_continue(campaign)
+    assert campaign.stop_reason == "max_total_training_runs_reached"
+
+
+def test_confirmation_never_fills_vacancies_with_partial_budget_manifests():
+    full = TrialBudget("final", epochs=5, data_fraction=1)
+    low = TrialBudget("short", epochs=1, data_fraction=.25)
+    rows = [("study", SimpleNamespace(trial_id=str(i), status="completed", budget=budget,
+             parameters={"lr": i}, metrics={"eer": score}))
+            for i, (budget, score) in enumerate([(full, .1), (low, .01), (low, .02)])]
+    assert select_candidates(rows, Objective("eer", "min"), 2, full.to_dict()) == rows[:1]
 
 
 @pytest.mark.parametrize("options", [
@@ -64,3 +89,32 @@ def test_comparison_arms_share_budget_and_isolate_protocol():
     assert arms["p0"]["preview"]["checkpoint_evaluations_per_trial_max"] == 3
     assert arms["full"]["preview"]["confirmation"]["reserved_runs"] == 6
     assert "runtime_options" not in request["context"]
+
+
+def test_controller_comparison_pairs_search_and_training_seeds_with_common_protocol():
+    from scripts.experiments.run_hpo_optimization_comparison import plans
+    request = {"comparison": "controllers", "seeds": [11, 22], "budget": {"max_training_runs": 13},
+               "context": {"sampler": "tpe", "pruner": "successive_halving", "cross_stage_probes": True}}
+    arms = plans(request)
+    assert len(arms) == 6
+    for seed in request["seeds"]:
+        for mode in ("fixed", "rule", "llm"):
+            arm = arms[f"{mode}_seed_{seed}"]["request"]
+            assert arm["budget"] == request["budget"]
+            context = arm["context"]
+            assert context["controller_mode"] == mode and context["sampler"] == "tpe"
+            assert context["runtime_options"]["training_seed"] == context["hpo_seed"] == seed
+            assert arm["enable_llm_advisor"] == context["cross_stage_probes"] == (mode == "llm")
+
+
+def test_cumulative_ablation_preserves_frozen_protocol_and_resource_limits():
+    from scripts.experiments.run_hpo_optimization_comparison import plans
+    from pathlib import Path
+    import json
+    path = Path(__file__).resolve().parents[2] / "configs/experiments/controller_comparison_vox1.json"
+    arms = plans(json.loads(path.read_bytes()), ablations=True)
+    assert len(arms) == 12
+    per_seed = [arm for name, arm in arms.items() if name.endswith("_seed_11")]
+    assert [len(a["request"]["context"]["cross_stage_decisions"]) for a in per_seed] == [0, 1, 2, 3]
+    assert all(arm["preview"] == per_seed[0]["preview"] for arm in per_seed)
+    assert all(arm["request"]["context"]["controller_mode"] == "llm" for arm in per_seed)

@@ -29,7 +29,7 @@ import speechbrain as sb
 from recipes.voxceleb.audio_compat import audio_io
 from recipes.voxceleb.batch_compat import with_padded_batch
 from recipes.voxceleb.score_normalization import CohortStatistics, validate_cohort_size
-from recipes.voxceleb.verification_compat import parse_verification_pair
+from recipes.voxceleb.verification_compat import normalization_mode, parse_verification_pair
 from speechbrain.utils.data_utils import download_file
 from speechbrain.utils.distributed import run_on_main
 from speechbrain.utils.logger import get_logger
@@ -94,18 +94,10 @@ def compute_embedding_loop(data_loader):
 def score_norm_mode(configuration=None):
     """Return the enabled score-normalization mode, or None for fast scoring."""
     configuration = params if configuration is None else configuration
-    value = configuration.get("score_norm")
-    if value is None or value is False:
-        return None
-    value = str(value).strip().lower()
-    if value in {"", "none", "false", "off", "disabled", "no"}:
-        return None
-    if value not in {"z-norm", "t-norm", "s-norm"}:
-        raise ValueError(
-            "score_norm must be one of: z-norm, t-norm, s-norm, none/off"
-        )
-    validate_cohort_size(configuration.get("cohort_size"))
-    return value
+    mode = normalization_mode(configuration.get("score_norm"))
+    if mode:
+        validate_cohort_size(configuration.get("cohort_size"))
+    return mode
 
 def get_verification_scores(veri_test):
     """Computes positive and negative scores given the verification split."""
@@ -300,7 +292,7 @@ if __name__ == "__main__":
     # Compute the EER
     logger.info("Computing EER..")
     # Reading standard verification split
-    with open(veri_file_path, encoding="utf-8") as f:
+    with open(veri_file_path, encoding="utf-8-sig") as f:
         veri_test = [line.rstrip() for line in f]
 
     positive_scores, negative_scores = get_verification_scores(veri_test)

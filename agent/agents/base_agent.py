@@ -6,14 +6,33 @@ import os
 import json
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
+from threading import Lock
 from pathlib import Path
 from typing import Any, List, Optional
+from agent.core.deadlines import remaining_wall_seconds, workflow_window
 
 from .advisory_response import (
     decode_json_response, extract_message_content, response_diagnostics,
     correction_prompt, validate_advice_response,
     exception_diagnostics, retryable_request_error, unsupported_feature, trial_ids_from_evidence,
 )
+
+
+_workflow_advisor_ledger = ContextVar("workflow_advisor_ledger", default=None)
+
+
+def exclusive_run(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError(f"{type(self).__name__} is already running a task; use a separate instance")
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._run_lock.release()
+    return run
 
 
 def _load_env() -> None:
@@ -53,6 +72,7 @@ class AdvisoryAgentBase:
         self.max_iterations = max_iterations
         self.verbose = verbose
         self._llm: Optional[Any] = None
+        self._run_lock = Lock()
 
     @property
     def llm(self) -> Any:
@@ -97,10 +117,28 @@ class AdvisoryAgentBase:
             if outer is None:
                 self._advisory_deadline = None
 
+    @contextmanager
+    def _account_advisor_calls(self, path):
+        """Data and coordination requests share the outer run's journal; HPO owns its Campaign journal."""
+        if not self.enable_llm_advisor or _workflow_advisor_ledger.get() is not None:
+            yield
+            return
+        from agent.hpo.resources import CampaignResourceBudget
+        ledger = CampaignResourceBudget(path, limits={}, resume=path.exists())
+        token = _workflow_advisor_ledger.set(ledger)
+        try:
+            yield
+        finally:
+            _workflow_advisor_ledger.reset(token)
+            ledger.close()
+
     def _advisory_remaining(self):
         resources = getattr(self, "_resource_budget", None)
         remaining = resources.check()["wall_seconds_remaining"] if resources else None
         local = max(0.0, getattr(self, "_advisory_deadline", None) - time.monotonic())
+        outer = remaining_wall_seconds()
+        if outer is not None:
+            local = min(local, outer)
         return min(local, remaining) if remaining is not None else local
 
     def _json_model(self, model):
@@ -220,10 +258,14 @@ class AdvisoryAgentBase:
                     current = copied.bind(**getattr(current, "kwargs", {}))
                 if hasattr(current, "bind"):
                     current = current.bind(timeout=min(120.0, remaining))
+                resources = getattr(self, "_resource_budget", None) or _workflow_advisor_ledger.get()
+                attempt_id = resources.start_advisor_attempt(self.model_name, component=type(self).__name__) if resources else None
                 started = time.monotonic()
                 try:
                     response = current.invoke(prompt)
                 except Exception as exc:
+                    if resources:
+                        resources.finish_advisor_attempt(attempt_id, "failed")
                     from agent.hpo.resources import ResourceBudgetExhausted
                     if isinstance(exc, ResourceBudgetExhausted):
                         raise
@@ -244,6 +286,8 @@ class AdvisoryAgentBase:
                         raise
                     time.sleep(delay)
                     continue
+                if resources:
+                    resources.finish_advisor_attempt(attempt_id, "success", getattr(response, "usage_metadata", None))
                 self._advisor_transport_events.append({
                     "attempt": attempt + 1, "status": "success",
                     "duration_seconds": time.monotonic() - started,
@@ -268,7 +312,9 @@ class LangGraphAgent(AdvisoryAgentBase):
                 request_id=request.request_id,
             )
         try:
-            return self.run_workflow(request)
+            with workflow_window(request.budget, request.context):
+                remaining_wall_seconds()
+                return self.run_workflow(request)
         except Exception as exc:
             return AgentTaskResult(
                 status="failed",

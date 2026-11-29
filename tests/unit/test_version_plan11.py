@@ -72,6 +72,23 @@ def test_dependency_order_and_scalable_graph():
     assert len(calls) == 17
 
 
+@pytest.mark.parametrize("proposed,expected,status", [
+    (["c", "a", "b"], ["c", "a", "b"], "applied"),
+    (["b", "c", "a"], ["a", "b", "c"], "rejected"),
+    (["a", "c", "a"], ["a", "b", "c"], "rejected"),
+    ([], ["a", "b", "c"], "keep_order"),
+])
+def test_coordinator_applies_only_feasible_complete_plan(proposed, expected, status):
+    registry, calls = AgentRegistry(), []
+    register(registry, "a", calls)
+    register(registry, "b", calls, requires=("a",))
+    register(registry, "c", calls)
+    state = workflow(registry, lambda *_: {"suggested_order": proposed,
+                     "diagnostics": ["c can run before a"], "notes": [], "risks": []}).run({}, {})
+    assert calls == expected
+    assert state["advice"]["status"] == status
+
+
 @pytest.mark.parametrize("missing", [True, False])
 def test_invalid_dependency_graph_fails_before_advice(missing):
     registry, calls = AgentRegistry(), []
@@ -400,6 +417,7 @@ def test_real_audio_filter_guard_before_materialization(tmp_path):
 def test_bad_coordination_advice_does_not_prevent_deterministic_execution():
     registry, calls = AgentRegistry(), []
     register(registry, "agent", calls)
+    register(registry, "other", calls)
     result = workflow(registry, lambda *args: ["wrong type"]).run({}, {})
-    assert result["completion"]["complete"] and calls == ["agent"]
+    assert result["completion"]["complete"] and calls == ["agent", "other"]
     assert "advice_error" in result["advice"]

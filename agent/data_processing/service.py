@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from .audio import register_audio_components
+from agent.core.deadlines import remaining_wall_seconds
 from .contracts import (
     DataIssue,
     DataOperation,
@@ -622,6 +623,7 @@ def execute_plan(
     *,
     output_root: Optional[Path] = None,
     initial_profile: Optional[DataProfile] = None,
+    preparation_cache: Optional[Path] = None,
 ) -> List[DataOperationResult]:
     results: List[DataOperationResult] = []
     current_dataset = plan.dataset
@@ -629,6 +631,7 @@ def execute_plan(
     policy = QualityPolicy.for_task(current_dataset.task_type, plan.quality_policy)
     operations = _execution_operations(plan.operations)
     for index, operation in enumerate(operations):
+        remaining_wall_seconds()
         if operation.operation not in AUDIT_OPERATIONS:
             validate_mutation_scope(current_dataset)
         processor = PROCESSORS.get(
@@ -636,6 +639,8 @@ def execute_plan(
         )
         parameters = dict(operation.parameters)
         parameters["_quality_policy"] = policy.to_dict()
+        if operation.operation == "prepare_speaker_dataset":
+            parameters["_preparation_cache"] = preparation_cache
         if output_root is not None:
             parameters["_output_uri"] = str(
                 output_root / f"{index:02d}-{operation.operation}"
@@ -725,7 +730,6 @@ def publish_dataset_version(
         raise ValueError(
             "cannot publish a dataset version with failed operations"
         )
-    version = _version_id(dataset, result_list)
     output_uri = next(
         (
             result.output_dataset_uri
@@ -738,6 +742,8 @@ def publish_dataset_version(
         result for result in result_list if result.output_dataset_uri
     ]
     final_output = output_results[-1] if output_results else None
+    prepared = (final_output.details if final_output else dataset.metadata).get("prepared_data") or {}
+    version = f"{dataset.dataset_id}-{prepared['protocol_sha256']}" if prepared else _version_id(dataset, result_list)
     if final_output is None:
         consumer_uri = dataset.source_uri
         consumption_status = "source_unchanged"
@@ -790,7 +796,7 @@ def publish_dataset_version(
         quality_decision=quality_decision,
         file_hashes=file_hashes,
         hashes_complete=hashes_complete,
-        prepared_data=dict((final_output.details if final_output else dataset.metadata).get("prepared_data") or {}),
+        prepared_data=dict(prepared),
         created_at=datetime.now().isoformat(),
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -808,6 +814,28 @@ def publish_dataset_version(
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     return record
+
+
+def load_published_version(path, expected_digest):
+    contents = path.read_bytes()
+    if expected_digest is not None and hashlib.sha256(contents).hexdigest() != expected_digest:
+        raise ValueError("published dataset version changed")
+    version = json.loads(contents)
+    prepared = version.get("prepared_data")
+    if prepared:
+        from .preparation import validate_prepared_data
+        if Path(prepared["root"]).resolve() != Path(version["consumer_uri"]).resolve():
+            raise ValueError("published consumer path conflicts with prepared data")
+        validate_prepared_data(prepared, verify_audio=True)
+    else:
+        expected = version["file_hashes"]
+        root = Path(version["output_uri"])
+        if not version.get("hashes_complete") or not root.exists():
+            raise ValueError("cannot verify published dataset; use a new data experiment")
+        hashes, complete = _hash_dataset(root, len(expected) + 1)
+        if not complete or hashes != expected:
+            raise ValueError("published dataset contents changed")
+    return version
 
 
 def dataset_spec_from_dict(data: Dict[str, Any]) -> DatasetSpec:
@@ -952,6 +980,7 @@ def _hash_dataset(source: Path, limit: int) -> tuple[Dict[str, str], bool]:
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
+                remaining_wall_seconds()
                 digest.update(block)
         name = (
             source.name

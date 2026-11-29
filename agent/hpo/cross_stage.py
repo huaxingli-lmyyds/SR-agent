@@ -28,6 +28,24 @@ def enabled(study):
     return bool(study.scheduler_state.get("cross_stage_policy"))
 
 
+DECISIONS = ("paired_promotion", "region_review", "campaign_boundary")
+
+
+def decision_policy(decisions=None):
+    if decisions is None:
+        return {"version": 1}
+    if (not isinstance(decisions, list) or any(d not in DECISIONS for d in decisions)
+            or len(set(decisions)) != len(decisions)):
+        raise ValueError(f"cross_stage_decisions must select distinct entries from {DECISIONS}")
+    if "region_review" in decisions and "paired_promotion" not in decisions:
+        raise ValueError("region_review requires observed paired_promotion evidence")
+    return {"version": 1, "decisions": [d for d in DECISIONS if d in decisions]}
+
+
+def decision_enabled(study, name):
+    return name in study.scheduler_state["cross_stage_policy"].get("decisions", DECISIONS)
+
+
 def validate_plan(study):
     if (
         study.controller_mode != "llm"
@@ -243,7 +261,8 @@ def opportunity(study, trials):
     reviews = study.scheduler_state.get("cross_stage_reviews") or []
     reviewed = {r["phase"] for r in reviews}
     if (
-        "paired_promotion" not in reviewed
+        decision_enabled(study, "paired_promotion")
+        and "paired_promotion" not in reviewed
         and len(observed) >= max(3, study.min_completed_per_rung)
         and remaining > 0
     ):
@@ -271,7 +290,7 @@ def opportunity(study, trials):
                     for index, t in enumerate(observed)
                 ],
             )
-    elif "region_review" not in reviewed and remaining > 0:
+    elif decision_enabled(study, "region_review") and "region_review" not in reviewed and remaining > 0:
         outcome = pair_outcome(study, trials)
         if outcome and outcome["status"] == "not_supported":
             return {

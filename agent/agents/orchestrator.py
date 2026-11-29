@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from agent.agents.base_agent import AdvisoryAgentBase
+from agent.agents.base_agent import AdvisoryAgentBase, exclusive_run
 from agent.agents.communication import AgentTaskRequest, MessageService
 from agent.agents.coordination import (
     AgentRegistration,
@@ -156,6 +156,7 @@ class CoordinatorAgent(AdvisoryAgentBase):
         if required:
             self.completion_policy.required_agent_types.add(registration.agent_type)
 
+    @exclusive_run
     def run(
         self,
         objective: str = "Improve the primary model metric",
@@ -163,14 +164,21 @@ class CoordinatorAgent(AdvisoryAgentBase):
         budget: Optional[Dict[str, Any]] = None,
     ) -> OrchestrationResult:
         self._run_started_at = datetime.now()
-        run_context = context or {}
+        run_context = dict(context or {})
         run_config_path = self.config_path
         if run_context.get("resume_experiment_id"):
-            run_config_path = str(
-                ExperimentTracker(self.hpo_experiments_dir).get_config_snapshot(
-                    str(run_context["resume_experiment_id"])
-                )
-            )
+            tracker = ExperimentTracker(self.hpo_experiments_dir)
+            eid = str(run_context["resume_experiment_id"])
+            run_config_path = str(tracker.get_config_snapshot(eid))
+            task = tracker.get_experiment(eid)["task"]
+            for key in ("primary_metric", "metric_mode"):
+                if run_context.get(key) is not None and run_context[key] != task[key]:
+                    raise ValueError(f"resume {key} conflicts with the persisted Study")
+                run_context[key] = task[key]
+            for key in ("dataset_uri", "data_folder"):
+                if run_context.get(key) and resolve_data_path(run_context[key]) != resolve_data_path(task["dataset"]):
+                    raise ValueError(f"resume {key} conflicts with the persisted Study")
+                run_context[key] = task["dataset"]
         config = ConfigParser(run_config_path).load_config(resolve_references=True)
         requested_dataset = run_context.get("dataset_uri") or run_context.get("data_folder")
         data_folder = str(resolve_data_path(requested_dataset or config.get("data_folder")))
@@ -247,7 +255,9 @@ class CoordinatorAgent(AdvisoryAgentBase):
             extensions={"orchestration": {"workflow": "langgraph", "registered_agents": self.registry.describe()}},
         )
         try:
-            state = workflow.run(workflow_context, workflow_budget)
+            ledger_path = self.manage_tracker.experiments_dir / self._manage_experiment_id / "advisor_costs.json"
+            with self._account_advisor_calls(ledger_path):
+                state = workflow.run(workflow_context, workflow_budget, started_at=self._run_started_at.timestamp())
         except Exception as exc:
             self.manage_tracker.update_orchestration_experiment(
                 self._manage_experiment_id, status="failed",
@@ -281,6 +291,7 @@ class CoordinatorAgent(AdvisoryAgentBase):
             extensions={"orchestration": {
                 "workflow": "langgraph",
                 "advice": state.get("advice") or {},
+                "advisor_ledger_path": str(ledger_path) if ledger_path.is_file() else None,
                 "task_results": compact_records,
                 "completion": completion.to_dict(),
                 "linked_experiment_summary": orchestration_summary,
@@ -311,6 +322,9 @@ class CoordinatorAgent(AdvisoryAgentBase):
 
     def _coordination_advisor(self, agents: List[Dict[str, Any]], context: Dict[str, Any]) -> Dict[str, Any]:
         compact_context = self._compact_request_context(context)
+        for key in ("default_order", "dependencies"):
+            if key in context:
+                compact_context[key] = context[key]
         prompt = render_prompt("orchestration_coordination_advisor", agents=agents, context=compact_context)
         return self._request_json_advice(prompt)
 
@@ -410,6 +424,7 @@ class CoordinatorAgent(AdvisoryAgentBase):
             return {"dispatch_status": "blocked", "blocked_by": summary.get("blocked_by") or []}
         if agent_type == "hpo_agent" or "best_trial_id" in summary:
             campaign = summary.get("campaign") or {}
+            resources = campaign.get("resource_budget") or summary.get("resource_budget")
             return {
                 "strategy": summary.get("strategy"),
                 "best_trial_id": summary.get("best_trial_id"),
@@ -419,6 +434,7 @@ class CoordinatorAgent(AdvisoryAgentBase):
                     "status": campaign.get("status"),
                     "stop_reason": campaign.get("stop_reason"),
                     "study_count": len(campaign.get("study_summaries") or []),
+                    **({"resource_budget": resources} if resources else {}),
                     "best_experiment_id": campaign.get("best_experiment_id"),
                     "best_value": campaign.get("best_value"),
                 },

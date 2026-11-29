@@ -53,6 +53,10 @@ def test_cli_exposes_resume_experiment_id() -> None:
     args = parse_args("--resume-experiment-id", "hpo_abc123")
 
     assert build_context(args)["resume_experiment_id"] == "hpo_abc123"
+    assert "primary_metric" not in build_context(args)
+    with pytest.raises(SystemExit, match="requires --resume-experiment-id"):
+        build_context(parse_args("--resume-campaign"))
+    assert build_context(parse_args("--resume-campaign", "--resume-experiment-id", "hpo_abc123"))["resume_campaign"]
 
 
 def test_evaluation_recovery_requires_explicit_resume():

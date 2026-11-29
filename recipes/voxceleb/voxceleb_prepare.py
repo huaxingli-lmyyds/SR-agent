@@ -155,9 +155,10 @@ def prepare_voxceleb(
     logger.info(msg)
 
     # Split data into 90% train and 10% validation (verification split)
-    wav_lst_train, wav_lst_dev = _get_utt_split_lists(
-        data_folder, split_ratio, verification_pairs_file, split_speaker, split_unit
-    )
+    if "train" in splits or "dev" in splits:
+        wav_lst_train, wav_lst_dev = _get_utt_split_lists(
+            data_folder, split_ratio, verification_pairs_file, split_speaker, split_unit
+        )
 
     # Creating csv file for training data
     if "train" in splits:
@@ -288,23 +289,9 @@ def _get_utt_split_lists(
     dev_lst = []
 
     print("Getting file list...")
+    from recipes.voxceleb.speaker_inventory import excluded_speaker_ids
+    test_spks = excluded_speaker_ids(verification_pairs_file)
     for data_folder in data_folders:
-        test_lst = []
-        with open(verification_pairs_file, encoding="utf-8") as fin:
-            for line_number, line in enumerate(fin, start=1):
-                pair = parse_verification_pair(
-                    line,
-                    source=verification_pairs_file,
-                    line_number=line_number,
-                )
-                if pair is None:
-                    continue
-                _, enrol_id, test_id = pair
-                test_lst.extend((enrol_id, test_id))
-        test_lst = set(sorted(test_lst))
-
-        test_spks = [snt.split("/")[0] for snt in test_lst]
-
         path = os.path.join(data_folder, "wav", "**", "*.wav")
         if split_speaker:
             # avoid test speakers for train and dev splits
@@ -496,7 +483,7 @@ def prepare_csv_enrol_test(data_folders, save_folder, verification_pairs_file):
         enrol_ids, test_ids = [], []
 
         # Get unique ids (enrol and test utterances)
-        with open(test_lst_file, encoding="utf-8") as fin:
+        with open(test_lst_file, encoding="utf-8-sig") as fin:
             for line_number, line in enumerate(fin, start=1):
                 pair = parse_verification_pair(
                     line,

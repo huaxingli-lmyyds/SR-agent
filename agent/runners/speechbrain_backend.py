@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional, Dict, Any, List, Tuple, Union
 from pathlib import Path
 from contextlib import contextmanager
+from functools import partial
 import csv
 import gc
 import hashlib
@@ -13,7 +14,10 @@ import re
 import random
 import os
 import shutil
+from tempfile import TemporaryDirectory
 import traceback
+
+from filelock import FileLock
 
 from agent.utils.path_tool import (
     get_prep_cache_dir,
@@ -151,21 +155,29 @@ def _augmentation_annotation_ready(annotation: Any) -> bool:
         return False
 
 
+def _prepare_augmentation_annotation(prepare, annotation, kind):
+    if not annotation:
+        prepare()
+        return
+    if _augmentation_annotation_ready(annotation):
+        return
+    path = Path(annotation)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock"):
+        if not _augmentation_annotation_ready(path):
+            prepare()
+        if not _augmentation_annotation_ready(path):
+            raise RuntimeError(f"{kind} augmentation preparation did not create a valid annotation: {path}")
+
+
 def _prepare_augmentation_inputs(sb: Any, hparams: Dict[str, Any]) -> None:
-    """Prepare augmentation annotations once and reuse valid frozen CSVs."""
+    """Every rank enters the barrier; only the main rank checks and builds the CSV."""
     for kind in ("noise", "rir"):
         prepare = hparams.get(f"prepare_{kind}_data")
         if prepare is None:
             continue
         annotation = hparams.get(f"{kind}_annotation")
-        if _augmentation_annotation_ready(annotation):
-            continue
-        sb.utils.distributed.run_on_main(prepare)
-        if annotation and not _augmentation_annotation_ready(annotation):
-            raise RuntimeError(
-                f"{kind} augmentation preparation did not create a valid "
-                f"annotation: {annotation}"
-            )
+        sb.utils.distributed.run_on_main(partial(_prepare_augmentation_annotation, prepare, annotation, kind))
 
 
 def _resolve_run_opts(
@@ -322,8 +334,9 @@ def _prepare_cached_data(stage, params, splits, sentence_len, random_segment=Fal
     cache_dir = _get_prep_cache_dir(
         _prep_cache_tag(stage, **arguments, pairs_sha256=pairs_hash), params.get("prep_cache_root")
     )
-    result = run_data_prep(**arguments, save_folder=str(cache_dir))
-    if params.get("prep_cache_root") and result.get("status") != "success":
+    with FileLock(cache_dir / ".prepare.lock"):
+        result = run_data_prep(**arguments, save_folder=str(cache_dir))
+    if (params.get("prep_cache_root") or pairs_hash) and result.get("status") != "success":
         # An isolated benchmark must not fall back to different preparation semantics.
         raise RuntimeError(f"isolated data preparation failed: {result.get('error')}")
     return result
@@ -348,15 +361,45 @@ def _evaluation_splits(normalization_mode: Optional[str]) -> List[str]:
 
 def _link_from_cache(cache_dir: Path, save_dir: Path, files: List[str]) -> None:
     save_dir.mkdir(parents=True, exist_ok=True)
-    for name in files:
-        src = cache_dir / name
-        dst = save_dir / name
-        if dst.exists() or not src.exists():
-            continue
-        try:
-            os.symlink(src, dst)
-        except OSError:
-            shutil.copy2(src, dst)
+    with TemporaryDirectory(dir=save_dir) as temporary:
+        for name in files:
+            src = cache_dir / name
+            dst = save_dir / name
+            if not src.is_file():
+                raise FileNotFoundError(f"data preparation did not publish {src}")
+            if dst.exists() and dst.samefile(src):
+                continue
+            staged = Path(temporary) / name
+            try:
+                os.symlink(src.resolve(), staged)
+            except OSError:
+                shutil.copy2(src, staged)
+            os.replace(staged, dst)
+
+
+def _bind_evaluation_cohort(params, exclusions, prepared):
+    """Resolve the CSV used for normalization under the frozen training exclusion scope."""
+    from recipes.voxceleb.speaker_inventory import excluded_speaker_ids
+
+    configured = resolve_project_path(params["train_data"])
+    if configured == (Path(params["save_folder"]) / "train.csv").resolve():
+        if prepared:
+            from agent.data_processing.preparation import prepared_training_overrides
+            configured = Path(prepared_training_overrides(prepared)["train_annotation"])
+        else:
+            cohort = {**params, "verification_file": exclusions,
+                      "data_prep_seed": params.get("data_prep_seed") or 0}
+            result = _prepare_cached_data("cohort", cohort, ["train"], 3.0)
+            configured = Path(result["save_folder"]) / "train.csv"
+    excluded = excluded_speaker_ids(exclusions)
+    with configured.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.DictReader(stream)
+        if "spk_id" not in (rows.fieldnames or ()):
+            raise ValueError("normalization cohort CSV requires spk_id")
+        for row in rows:
+            if not row["spk_id"] or row["spk_id"] in excluded:
+                raise ValueError(f"invalid or excluded speaker in normalization cohort: {row['spk_id']!r}")
+    params["train_data"] = str(configured)
 
 
 def run_data_prep(
@@ -396,7 +439,16 @@ def run_data_prep(
         save_path = Path(save_folder)
         save_path.mkdir(parents=True, exist_ok=True)
         verification_local = save_path / os.path.basename(str(verification_file))
-        download_file(str(verification_file), str(verification_local))
+        source_pairs = Path(verification_file)
+        if source_pairs.is_file():
+            if (not verification_local.is_file()
+                    or source_pairs.read_bytes() != verification_local.read_bytes()):
+                with TemporaryDirectory(dir=save_path) as temporary:
+                    staged = Path(temporary) / verification_local.name
+                    shutil.copyfile(source_pairs, staged)
+                    os.replace(staged, verification_local)
+        else:
+            download_file(str(verification_file), str(verification_local))
         with _data_prep_random_state(data_prep_seed):
             prepare_module.prepare_voxceleb(
                 data_folder=data_folder,
@@ -482,8 +534,11 @@ def run_evaluation(
                 "scores_path": None,
             }
 
+        cohort_exclusions = prepared = None
         if isinstance(overrides, dict):
             overrides, override_run_opts = _runtime_options_from_overrides(overrides)
+            cohort_exclusions = overrides.pop("_cohort_exclusions", None)
+            prepared = overrides.pop("_prepared_data", None)
         else:
             overrides = list(overrides or [])
             override_run_opts = {}
@@ -521,7 +576,9 @@ def run_evaluation(
                 params[key] = str(resolved)
 
         normalization_mode = verification_module.score_norm_mode(params)
-        splits = _evaluation_splits(normalization_mode)
+        if normalization_mode and cohort_exclusions:
+            _bind_evaluation_cohort(params, cohort_exclusions, prepared)
+        splits = _evaluation_splits(normalization_mode if not cohort_exclusions else None)
         cache_result = _prepare_cached_data("eval", params, splits, 3.0)
 
         if cache_result.get("status") == "success":
@@ -583,7 +640,7 @@ def run_evaluation(
                 train_dataloader
             )
 
-        with open(veri_file_path, encoding="utf-8") as f:
+        with open(veri_file_path, encoding="utf-8-sig") as f:
             veri_test = [line.rstrip() for line in f]
 
         positive_scores, negative_scores = verification_module.get_verification_scores(

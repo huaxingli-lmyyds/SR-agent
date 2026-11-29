@@ -63,6 +63,25 @@ def keep():
     )
 
 
+def test_ablations_enforce_dependencies_before_advisor_and_at_application(setup_cross_stage):
+    service, study = setup_cross_stage
+    with pytest.raises(ValueError, match="requires observed"):
+        cross_stage.decision_policy(["region_review"])
+    ts = initial_trials(service, study)
+    study.scheduler_state["cross_stage_policy"] = cross_stage.decision_policy([])
+    assert not cross_stage.opportunity(study, ts)["eligible"]
+    assert not cross_stage.review(service, study, pair_proposal(ts))["accepted"]
+    study.scheduler_state["cross_stage_policy"] = cross_stage.decision_policy(["paired_promotion"])
+    assert cross_stage.review(service, study, pair_proposal(ts))["accepted"]
+    for i, tid in enumerate(study.scheduler_state["cross_stage_pair"]["child_trial_ids"]):
+        finish(service, study, service.load_trial(study.experiment_id, tid), 0.09 - 0.02 * i)
+    study = service.load_study(study.experiment_id)
+    trials = service.list_trials(study.experiment_id)
+    assert cross_stage.pair_outcome(study, trials)["status"] == "supported_observation"
+    assert not cross_stage.opportunity(study, trials)["eligible"]
+    assert not cross_stage.review(service, study, region_proposal(study, trials))["accepted"]
+
+
 def initial_trials(service, study):
     ts = service.suggest_trials(study, 3)
     for index, t in enumerate(ts):

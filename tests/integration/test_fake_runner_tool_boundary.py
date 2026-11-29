@@ -57,7 +57,12 @@ def test_evaluation_tool_uses_registered_runner_and_records_result(
     monkeypatch,
 ) -> None:
     tracker = ExperimentTracker(tmp_path / "experiments")
+    from agent.hpo.protocol import file_sha256
     protocol, protocol_execution = _validation_protocol(tmp_path, minimal_config)
+    heldout = tmp_path / "heldout.txt"
+    heldout.write_text("1 h1/a.wav h1/b.wav\n0 h1/a.wav h2/c.wav\n")
+    exclusion = tmp_path / "exclude.txt"
+    exclusion.write_bytes(Path(protocol["validation_pairs"]).read_bytes() + heldout.read_bytes())
     checkpoint = tmp_path / "fake.ckpt"
     checkpoint.write_text("fake", encoding="utf-8")
     experiment_id = tracker.create_hpo_experiment(
@@ -65,7 +70,9 @@ def test_evaluation_tool_uses_registered_runner_and_records_result(
         data_folder=str(dataset_dir),
         task={"type": "speaker_verification", "dataset": str(dataset_dir)},
         model={"family": "ecapa_tdnn", "implementation": "fake"},
-        execution={"runner": "fake", **protocol_execution},
+        execution={"runner": "fake", **protocol_execution, "heldout_checkpoint": str(checkpoint),
+                   "training_exclusion_pairs_path": str(exclusion),
+                   "training_exclusion_pairs_sha256": file_sha256(exclusion)},
     )
     tracker.update_hpo_experiment(
         experiment_id,
@@ -82,12 +89,17 @@ def test_evaluation_tool_uses_registered_runner_and_records_result(
     (tmp_path / "evaluation").mkdir()
 
     try:
-        payload = json.loads(evaluation_tools.RunEvaluation.invoke({
+        arguments = {
             "experiment_id": experiment_id,
             "verification_config": protocol["verification_config"],
-            "verification_pairs": protocol["validation_pairs"],
+            "verification_pairs": str(heldout),
             "evaluation_split": "test",
-        }))
+        }
+        for changed in ({"model_path": str(tmp_path / "other")},
+                        {"verification_pairs": protocol["validation_pairs"]}):
+            rejected = json.loads(evaluation_tools.RunEvaluation.invoke({**arguments, **changed}))
+            assert rejected["status"] == "failed"
+        payload = json.loads(evaluation_tools.RunEvaluation.invoke(arguments))
     finally:
         if previous is None:
             RUNNER_ADAPTERS.pop("fake", None)
@@ -98,6 +110,7 @@ def test_evaluation_tool_uses_registered_runner_and_records_result(
     assert payload["status"] == "success"
     assert payload["metrics"]["test"]["eer"] == 0.03
     assert record["metrics"]["test"]["min_dcf"] == 0.12
+    assert record["execution"]["verification_config_sha256"] == protocol_execution["verification_config_sha256"]
 
 
 def test_checkpoint_selection_is_scoped_to_trial() -> None:

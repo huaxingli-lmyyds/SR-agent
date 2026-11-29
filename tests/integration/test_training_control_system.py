@@ -103,6 +103,7 @@ def test_early_stopped_trials_skip_evaluation_and_resume_without_retraining(
 
 
 def _distributed_epoch_worker(rank, rendezvous, output):
+    from datetime import timedelta
     from types import SimpleNamespace
     import torch
     from agent.hpo.training_control import (
@@ -112,9 +113,23 @@ def _distributed_epoch_worker(rank, rendezvous, output):
     from tests.unit.test_training_control import specification
 
     torch.distributed.init_process_group(
-        "gloo", init_method=rendezvous, rank=rank, world_size=2
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
     )
     try:
+        from agent.runners import speechbrain_backend
+        import speechbrain as sb
+        annotation = Path(output) / "noise.csv"
+        def prepare_noise():
+            assert rank == 0
+            annotation.write_text("ID,duration,wav,wav_format,wav_opts\nn,1,n.wav,wav,\n")
+            torch.distributed.send(torch.ones(1), dst=1)
+        if rank == 1:
+            # Enter preparation only after rank 0 publishes the CSV. Both ranks
+            # must still participate in SpeechBrain's run_on_main barrier.
+            torch.distributed.recv(torch.empty(1), src=0)
+        speechbrain_backend._prepare_augmentation_inputs(sb, {
+            "prepare_noise_data": prepare_noise, "noise_annotation": str(annotation),
+        })
         brain = SimpleNamespace(
             device="cpu",
             hparams=SimpleNamespace(

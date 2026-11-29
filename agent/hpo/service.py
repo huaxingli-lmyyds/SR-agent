@@ -133,6 +133,7 @@ class HPOService:
         controller_mode: str = "auto",
         hypothesis_probes_enabled: bool = False,
         cross_stage_probes_enabled: bool = False,
+        cross_stage_decisions: Optional[List[str]] = None,
     ) -> HPOStudy:
         self._validate_record_id(experiment_id, "experiment_id")
         if pruner_strategy is None and strategy == "successive_halving" and len(budgets) < 2:
@@ -202,6 +203,8 @@ class HPOService:
             )
         if type(cross_stage_probes_enabled) is not bool:
             raise ValueError("cross_stage_probes must be a boolean")
+        if cross_stage_decisions is not None and not cross_stage_probes_enabled:
+            raise ValueError("cross_stage_decisions requires cross_stage_probes")
         probe_policy = hypothesis_probes.policy_for(hypothesis_probes_enabled)
         if probe_policy and (controller_mode != "llm" or sampler_strategy != "tpe"):
             raise ValueError("hypothesis probes require an LLM controller starting with TPE")
@@ -255,7 +258,8 @@ class HPOService:
                 "active_decision_id": planning_decision_id,
                 "active_proposal_id": proposal_id,
                 **({"hypothesis_probe_policy": probe_policy} if probe_policy else {}),
-                **({"cross_stage_policy": {"version": 1}} if cross_stage_probes_enabled else {}),
+                **({"cross_stage_policy": cross_stage.decision_policy(cross_stage_decisions)}
+                   if cross_stage_probes_enabled else {}),
             },
             warm_start_trials=list(warm_start_trials or []),
             history_context=self._build_history_context(experiment_id, objectives[0]),
@@ -473,6 +477,7 @@ class HPOService:
             "metric_units": task.get("metric_units"),
             "config_sha256": sha256(self.tracker.get_config_snapshot(experiment_id).read_bytes()).hexdigest(),
             "evaluation_config": execution.get("evaluation_config_path"),
+            **({"cohort_protocol": execution["cohort_protocol"]} if "cohort_protocol" in execution else {}),
             "verification_config_sha256": execution.get(
                 "verification_config_sha256"
             ),
@@ -533,8 +538,39 @@ class HPOService:
                 continue
         raise ValueError("no valid fallback sampler for exhausted agent_proposal queue")
 
+    @staticmethod
+    def _finish_search_region(study, trials, reason):
+        """Restore the candidate policy that preceded this one-batch experiment."""
+        region = study.scheduler_state.pop("temporary_search_region")
+        policy = region["previous_policy"]
+        study.search_space = search_space_from_dict(policy["search_space"])
+        study.candidate_strategy = policy["sampler"]
+        study.sampler_config = policy["sampler_config"]
+        used = {_candidate_signature(t.parameters) for t in trials}
+        study.pending_candidate_proposals = [
+            p for p in policy["pending_candidates"]
+            if _candidate_signature(p["parameters"]) not in used
+        ]
+        study.scheduler_state.update(active_decision_id=policy["decision_id"],
+                                     active_proposal_id=policy["proposal_id"])
+        phase = study.search_phases[-1]
+        phase.update(end_trial_index=len(trials) - 1, region_end_reason=reason)
+        previous = study.search_phases[region["previous_phase"]] if region["previous_phase"] >= 0 else {}
+        study.search_phases.append({
+            "phase_index": len(study.search_phases), "start_trial_index": len(trials),
+            "end_trial_index": None, "trigger": "restore_search_space",
+            "sampler": policy["sampler"], "sampler_config": policy["sampler_config"],
+            "proposal_id": policy["proposal_id"], "decision_id": policy["decision_id"],
+            "fallback_sampler": previous.get("fallback_sampler"),
+            "fallback_sampler_config": previous.get("fallback_sampler_config") or {},
+            "reason_codes": [reason], "created_at": datetime.now().isoformat(),
+        })
+
     def suggest_trials(self, study: HPOStudy, count: int) -> List[Trial]:
         existing_trials = self.list_trials(study.experiment_id)
+        region = study.scheduler_state.get("temporary_search_region")
+        if region:
+            count = min(count, region["maximum_candidates"])
         initial_trials = [trial for trial in existing_trials if trial.rung == 0]
         initial_limit = (
             study.initial_trial_count or study.max_trials
@@ -582,7 +618,6 @@ class HPOService:
             **suggest_kwargs,
         )
         if focus:
-            focus["consumed"] = True
             focus["compatible_initial_observations"] = sum(
                 all(name in t.parameters and bounds["low"] <= t.parameters[name] <= bounds["high"]
                     for name, bounds in focus["bounds"].items())
@@ -590,9 +625,10 @@ class HPOService:
             )
             if not raw_suggestions:
                 focus["fallback_reason"] = "region_produced_no_unique_candidate"
+                focus["consumed"] = True
+                self._save_study(study)
                 raw_suggestions = strategy.suggest(study.search_space, count, **suggest_kwargs)
                 focus = None
-            self._save_study(study)
         suggestions = []
         rejected = []
         proposal_by_signature = {
@@ -618,8 +654,13 @@ class HPOService:
                 "rejected": rejected,
                 "created_at": datetime.now().isoformat(),
             })
+        if region and not suggestions:
+            self._finish_search_region(study, existing_trials, "no_usable_region_candidate")
+            self._save_study(study)
+            return self.suggest_trials(study, count)
         if focus and not suggestions:
             focus["fallback_reason"] = "region_candidates_rejected_by_validator"
+            focus["consumed"] = True
             self._save_study(study)
             # The focus has already been consumed; this bounded retry uses the global domain.
             return self.suggest_trials(study, count)
@@ -722,6 +763,10 @@ class HPOService:
         for trial in trials:
             self.save_trial(study.experiment_id, trial)
             study.trial_ids.append(trial.trial_id)
+        if region:
+            self._finish_search_region(study, [*existing_trials, *trials], "batch_generated")
+        if focus:
+            focus["consumed"] = True
         if active_decision_id and trials:
             for review in reversed(study.strategy_reviews):
                 if (review.get("decision") or {}).get("decision_id") != active_decision_id:
@@ -915,6 +960,9 @@ class HPOService:
         if sampler != "grid_search":
             return True
         history = [*self.compatible_warm_start_trials(study), *trials]
+        if study.scheduler_state.get("temporary_search_region"):
+            # suggest_trials can still fall back to the preceding sampler and domain.
+            return True
         return bool(STRATEGIES.get("grid_search").suggest(
             study.search_space,
             1,
@@ -1206,14 +1254,15 @@ class HPOService:
         feedback = analyzer.analyze(study, trials)
         mode = self._controller_mode(study, proposal)
         from .opportunities import enabled as opportunities_enabled, analyze as analyze_opportunity
+        submitted_proposal = proposal
+        controller_rejections: List[Dict[str, Any]] = []
         if opportunities_enabled(study) and proposal is not None and mode == "llm":
             opportunity = analyze_opportunity(study, trials, minimum=self.evidence_gate.min_same_fidelity_trials, remaining_runs=self.remaining_training_runs(study))
             feedback["decision_opportunity"] = opportunity.to_dict()
             if not opportunity.eligible:
+                controller_rejections.append({"field": "proposal", "reason": opportunity.reason})
                 proposal = StrategyProposal(action="keep_strategy", reason_codes=[opportunity.reason])
-        submitted_proposal = proposal
         probe_opportunity = hypothesis_probes.opportunity(study, trials)
-        controller_rejections: List[Dict[str, Any]] = []
         gate_record: Dict[str, Any] = {}
         if mode == "fixed":
             if submitted_proposal is not None:
@@ -1259,6 +1308,9 @@ class HPOService:
 
         gate_approved_proposal = proposal
         blocked_fields: List[Dict[str, Any]] = list(controller_rejections)
+        if study.scheduler_state.get("temporary_search_region") and proposal:
+            blocked_fields.append({"field": "runtime_policy", "reason": "pending temporary search batch"})
+            proposal = StrategyProposal(action="keep_strategy")
         legacy_pruner_request = (
             proposal.requested_strategy
             if proposal is not None and proposal.requested_strategy == "successive_halving"
@@ -1295,6 +1347,7 @@ class HPOService:
         previous_sampler = study.candidate_strategy or sampler_strategy
         previous_sampler_config = dict(study.sampler_config)
         previous_search_space = study.search_space.to_dict()
+        previous_pending = list(study.pending_candidate_proposals)
         decision = OptimizationPlanDecisionPolicy().review(
             proposal,
             base_sampler=previous_sampler,
@@ -1410,12 +1463,26 @@ class HPOService:
             or study.search_space.to_dict() != previous_search_space
         )
         if phase_changed:
+            if study.search_space.to_dict() != previous_search_space:
+                study.scheduler_state["temporary_search_region"] = {
+                    "decision_id": decision.decision_id,
+                    "maximum_candidates": study.candidate_batch_size or 1,
+                    "previous_phase": len(study.search_phases) - 1,
+                    "previous_policy": {
+                        "sampler": previous_sampler, "sampler_config": previous_sampler_config,
+                        "search_space": previous_search_space, "pending_candidates": previous_pending,
+                        "decision_id": study.scheduler_state.get("active_decision_id"),
+                        "proposal_id": study.scheduler_state.get("active_proposal_id"),
+                    },
+                }
             study.scheduler_state.pop("candidate_generation_exhausted", None)
             if study.search_phases:
                 study.search_phases[-1]["end_trial_index"] = len(trials) - 1
             study.search_phases.append({
                 "phase_index": len(study.search_phases),
                 "sampler": study.candidate_strategy,
+                **({"maximum_candidates": study.candidate_batch_size or 1,
+                    "expires_after_batches": 1} if study.search_space.to_dict() != previous_search_space else {}),
                 "sampler_config": dict(study.sampler_config),
                 "start_trial_index": len(trials),
                 "end_trial_index": None,
@@ -1539,6 +1606,13 @@ class HPOService:
         previous_status = study.status
         promotion_repairs = self._reconcile_promotions(study)
         persisted_trials = self.list_trials(study.experiment_id)
+        region = study.scheduler_state.get("temporary_search_region")
+        if region and any(t.rung == 0 and t.provenance.get("decision_id") == region["decision_id"]
+                          for t in persisted_trials):
+            self._finish_search_region(study, persisted_trials, "interrupted_batch_recovered")
+        focus = study.scheduler_state.get("cross_stage_focus")
+        if focus and any(t.provenance.get("region_id") == focus["region_id"] for t in persisted_trials):
+            focus["consumed"] = True
         evaluation_retries = {}
         if retry_failed_evaluations:
             # Validate every checkpoint before reopening anything. Training

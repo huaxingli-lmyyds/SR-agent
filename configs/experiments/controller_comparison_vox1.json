@@ -1,0 +1,48 @@
+{
+  "comparison": "controllers",
+  "heldout_test_pairs": "result_v1/veri_test2.txt",
+  "seeds": [11, 22, 33],
+  "config_path": "configs/train_ecapa_tdnn_vox1_full.yaml",
+  "context": {
+    "data_folder": "datasets/voxceleb1",
+    "primary_metric": "eer",
+    "metric_mode": "min",
+    "sampler": "tpe",
+    "pruner": "successive_halving",
+    "sampler_config": {"n_startup_trials": 3},
+    "cross_stage_probes": true,
+    "search_space": {
+      "parameters": [
+        {"name": "lr", "parameter_type": "float", "scale": "log", "low": 0.0005, "high": 0.003},
+        {"name": "margin", "parameter_type": "float", "low": 0.15, "high": 0.3},
+        {"name": "weight_decay", "parameter_type": "float", "scale": "log", "low": 0.0000005, "high": 0.00002}
+      ]
+    },
+    "budgets": [
+      {"stage": "screen", "epochs": 1, "data_fraction": 1, "max_duration_seconds": 7200},
+      {"stage": "promote", "epochs": 3, "data_fraction": 1, "max_duration_seconds": 14400},
+      {"stage": "full", "epochs": 6, "data_fraction": 1, "max_duration_seconds": 28800}
+    ],
+    "runtime_options": {
+      "device": "cuda:0",
+      "promotion_training": "restart",
+      "confirmation_enabled": true,
+      "confirmation_top_k": 2,
+      "confirmation_seeds": 3,
+      "verification_config": "configs/verification_ecapa_vox1_full.yaml",
+      "validation_pairs": "result_v1/hpo_validation.txt",
+      "training_exclusion_pairs": "result_v1/training_exclusions.txt"
+    }
+  },
+  "budget": {
+    "max_gpu_hours": null,
+    "max_wall_seconds": null,
+    "max_training_runs": 13,
+    "max_studies": 3,
+    "max_total_training_runs": 45,
+    "initial_trial_count": 9,
+    "promotion_limits": [3, 1],
+    "candidate_batch_size": 3,
+    "max_retries": 0
+  }
+}

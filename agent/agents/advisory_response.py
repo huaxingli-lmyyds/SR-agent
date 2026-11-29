@@ -207,6 +207,8 @@ def validate_advice_response(value: dict, prompt: str) -> None:
         "notes",
         "suggested_operations" if kind == "data_processing" else "risks",
     }
+    if kind == "coordination" and "suggested_order" in contract.get("required_keys", []):
+        required.add("suggested_order")
     if set(value) != required:
         raise ValueError(
             f"response keys must be exactly {sorted(required)}; got {sorted(value)}"

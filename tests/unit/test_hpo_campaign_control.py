@@ -135,6 +135,20 @@ def test_complete_bracket_cost_screens_unaffordable_plan(
         == 13
     )
     assert campaign_control.rule_choice(evidence) == "compact"
+    campaign.control_state["confirmation"] = {"reserved_runs": 3, "training_runs": 1}
+    plans = campaign_control.options(service, study, campaign)
+    evidence = campaign_control.context(service, study, campaign, plans, {"gpu_hours_remaining": 13})
+    assert evidence["estimated_confirmation_reserve"] == {
+        "runs": 2, "complete": True, "gpu_hours": 2, "stage_seconds": 24}
+    assert "continue" not in plans and "compact" in plans
+    from agent.agents.hpo_agent import HPOAgent
+    from types import SimpleNamespace
+    study.controller_mode = "fixed"
+    study.scheduler_state.pop("cross_stage_policy")
+    resources = SimpleNamespace(check=lambda: {"gpu_hours_remaining": 13})
+    HPOAgent._review_campaign_boundary(SimpleNamespace(_resource_budget=resources), service.tracker, service, study, campaign)
+    assert campaign.stop_reason == "no_feasible_next_study"
+    assert campaign.study_summaries[-1]["confirmation_resource_check"]["confirmation_reserve"]["runs"] == 2
 
 
 def test_actual_cost_feedback_uses_current_executor_fields(setup_cross_stage):
