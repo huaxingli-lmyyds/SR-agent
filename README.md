@@ -4,6 +4,20 @@
 
 SR-agent is a multi-agent hyperparameter-optimization framework for speaker-recognition experiments. The project includes LangGraph orchestration, data-processing handoff, HPO strategy selection, trial scheduling, structured experiment records, and pluggable model/runner adapters.
 
+## 2026-11-30 版本说明
+
+- **数据准备与交接**。下游智能体核对数据处理阶段发布的数据版本、消费路径和质量状态。显式传入的数据与已发布的交接记录冲突时，系统在训练前报告错误。
+- **预算与编排**。嵌套工作流共享运行截止时间，HPO 记录模型咨询尝试与用量，并在 Campaign 中检查搜索和最终确认的可用预算。
+- **控制器对照实验**。VoxCeleb1 配置支持比较固定策略、规则控制和 LLM 控制，也可通过 `--ablations` 逐项考察成对晋级、下一批搜索区域调整和 Campaign 决策。
+
+在仓库根目录运行以下命令可预览各实验组和种子对应的计划：
+
+```bash
+python scripts/experiments/run_hpo_optimization_comparison.py --request configs/experiments/controller_comparison_vox1.json --output experiment_results/controller_comparison
+```
+
+正式运行时，先在配置副本中设置正数 `budget.max_gpu_hours`，核对训练数据路径、验证配对和训练排除文件，再使用该副本并添加 `--execute`。各组结果汇总在输出目录的 `comparison.json`。
+
 ## Raw audio, agent extensions and training decisions
 
 Pass labelled raw recordings to the data agent with `--prepare-audio`. It creates
