@@ -79,6 +79,17 @@ save/
 *.safetensors
 scores.txt
 
+# Slurm and Apptainer artifacts can also be written outside the run directory.
+slurm-*.out
+slurm-*.err
+*.sif
+
+# Generated benchmark outputs when a custom output directory is used.
+paired_results.json
+heldout_results.json
+heldout_summary.json
+locked_winner.json
+
 # Training dashboards and experiment-tracking output
 events.out.tfevents.*
 tensorboard/
