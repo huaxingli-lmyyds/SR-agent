@@ -35,6 +35,7 @@ from .strategies import (
     CandidateStrategyRegistry,
     GridSearchStrategy,
     OptunaTPEStrategy,
+    OptunaGPStrategy,
     RandomSearchStrategy,
     SuccessiveHalvingStrategy,
 )
@@ -72,6 +73,7 @@ __all__ = [
     "AdaptiveSearchStrategy",
     "AgentProposalStrategy",
     "OptunaTPEStrategy",
+    "OptunaGPStrategy",
     "CandidateStrategy",
     "CandidateStrategyRegistry",
     "SuccessiveHalvingStrategy",

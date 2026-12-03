@@ -707,6 +707,8 @@ class HPOScheduler:
         return {"route": "next" if promoted else "complete", "completed_since_review": 0 if promoted else state.get("completed_since_review", 0)}
 
     def _make_strategy_proposal(self, trigger: str) -> Optional[StrategyProposal]:
+        if self.study.scheduler_state.get("campaign_boundary_only"):
+            return None
         if self.study.controller_mode != "llm" or not self.strategy_reviewer:
             return None
         feedback = HPOFeedbackAnalyzer().analyze(

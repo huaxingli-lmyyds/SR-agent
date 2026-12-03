@@ -315,3 +315,115 @@ python -m pytest tests/unit/test_hpo_benchmark.py tests/unit/test_benchmark_voxc
 Ruff F/E9 检查通过。GPU 5 的 BF16/batch 32 实际一轮训练、验证和 checkpoint 锁定成功。
 后续并行锁验证与本批实验的最终状态以对应实验目录报告为准。
 并行锁补丁后的完整回归为 574 通过、1 跳过；GPU 0、2 的并行真实校准均成功。
+
+## 跨轮反馈对照实验
+
+入口仍为 `scripts/experiments/run_hpo_benchmark.py`。旧配置默认单轮；新增配置
+`configs/experiments/campaign_ecapa_vox1.json` 启用跨轮协议。建议先比较
+`tpe_successive_halving,rule,system`：固定 TPE+SH、规则控制、智能体控制。
+三组共享初始搜索空间、数据划分、可用资源和最终验证协议；后两组使用同一份动作菜单。
+
+### 默认参数
+
+| 项目 | 新配置 |
+| --- | --- |
+| 搜索维度 | lr、margin、weight_decay、batch_size、sentence_len |
+| lr | 0.0002–0.006，对数 |
+| margin | 0.1–0.4 |
+| weight_decay | 1e-7–1e-4，对数 |
+| batch_size | 16、24、32，每卡 |
+| sentence_len | 2、3、4 秒 |
+| Campaign | 最多 3 个 Study，每个最多 13 次训练，总计最多 39 次 |
+| 初始 SH | 9 个候选，晋级名额 3→1，训练 1→3→6 轮 |
+| 较晚筛选 | 6 个候选，晋级名额 3→1，训练 2→4→6 轮，reduction_factor=2 |
+| 完整训练搜索 | 3 个候选，各训练 6 轮，不剪枝 |
+| 补充验证 | 每次 2 次训练，Campaign 最多使用 4 次训练 |
+| 资源上限 | 每组每种子最多 96 GPU 小时、120 小时墙钟时间 |
+| 种子 | 11、22、33 |
+
+这些是启动配置，不是已实测的最优区间。批量和语音长度增加可能影响显存和耗时。
+现有旧实验配置及结果不变。
+
+### 决策与预算
+
+完成一个 Study 后，控制器读取各轮验证指标、学习摘要、成本、失败情况和补充验证结果。
+可选择保持搜索、缩减候选、恢复全域、已获支持的局部搜索，以及预先声明的 `plan_*` 方案。
+这些方案可以改变中间训练轮数、晋级名额、reduction_factor 和是否使用 SH；只在下一 Study 生效。
+最终预算、验证集、目标指标与资源上限始终冻结。模型不能直接提交任意预算。
+
+`validate_pair` 对当前最佳完整训练配置与一个只有低预算成绩的候选做完整预算配对验证。
+它不要求候选事先证明更优；缺少后期训练证据即可成为验证理由。两个配置使用同一轮训练种子，
+重新训练，验证结果回流到后续决策。单个种子的配对结果不构成统计显著性证据。
+已经验证过的候选不会再次补充验证。
+
+补充验证本身占一个 Study，消耗总训练配额和相同的 GPU/墙钟账本，并受 `validation_max_runs`
+额外限制。它不是另送的预算；因此使用补充验证会减少常规搜索机会。独立种子最终确认
+`confirmation_enabled` 是另一机制，本配置未启用，也不应与留出测试混淆。
+
+多轮对照将 Study 内控制冻结，仅在边界决策，避免规则组和智能体组获得不同权限。
+原有 `cross_stage_probes`、`hypothesis_probes` 在此协议下关闭。
+`allowed_search_space` 可单独声明全局允许域，初始空间必须在其中；本配置三组从相同全域出发。
+如使用不同初始范围，应另做对照并明确披露。
+
+相同上限不代表各组实际消耗相同：停止、紧缩和补充验证都可能改变消耗。
+比较时同时报告验证 EER/minDCF、实际 GPU 时间、墙钟时间、调用成本及使用的训练次数，
+不能仅凭某组耗时更少就声称同预算性能更好。
+
+### 运行与恢复
+
+先预览（不训练、不调用模型）：
+
+```bash
+conda run -n agent python scripts/experiments/run_hpo_benchmark.py \
+  --config configs/experiments/campaign_ecapa_vox1.json \
+  --only tpe_successive_halving,rule,system --dry-run
+```
+
+正式运行沿用原入口，去掉 `--dry-run`，显式提供 `--data-folder`、`--validation-pairs`、
+`--test-pairs` 和新的 `--output-dir`。搜索只使用验证集；留出测试仍由独立命令执行。
+真实训练和外部模型调用需在相应运行授权下另行启动。
+
+中断后使用 `--resume --output-dir <目录>`。入口选择最新 Study，恢复已有训练与边界决策，
+并根据冻结的请求继续余下轮次，不重置 Campaign 资源账本。恢复时仍会校验源代码、配置和数据指纹。
+
+每组 `result.json` 中的 `campaign.study_summaries` 包含各轮决策及实际方案；
+补充验证记录在 `campaign_validation`、`validation_outcome`，调用记录在 `advisor.jsonl`。
+`trials.json` 汇总所有轮次，最终模型从满足固定完整预算的验证结果中选择。
+
+### 自适应搜索范围与优化器组合
+
+`configs/experiments/campaign_ecapa_vox1_adaptive.json` 启用 `campaign_adaptation`。
+它在 Study 边界执行真实决策：下一轮可扩张、收缩或平移数值范围、调整类别集合，
+也可在 random、TPE、多变量 TPE、GP 和局部扰动搜索间切换。局部扰动是原有
+`adaptive_search`，不应表述为新的贝叶斯优化算法。预算和剪枝方式通过已验证的
+`next_study_plans` 选择；最终确认预算、数据划分、指标与总资源上限始终冻结。
+
+初始范围为 lr=[5e-4, 3e-3]、margin=[0.15, 0.30]、weight_decay=[5e-7, 2e-5]。
+允许探索的外层范围为 lr=[2e-4, 6e-3]、margin=[0.1, 0.4]、weight_decay=[1e-7, 1e-4]。
+batch_size=[16, 24, 32] 和 sentence_len=[2, 3, 4] 均可选择子集，之后仍可恢复。
+`fixed_baselines_use_allowed_space=true` 让固定优化器基线直接使用外层范围；
+rule 与 system 从相同初始范围开始，并拥有相同修改权限。该设计衡量整个自适应策略，
+若要分离 LLM 决策贡献，重点比较 rule 与 system，并补充相同初始范围的固定优化器消融。
+
+默认至少观察 5 个不同配置的同预算有效结果，才允许修改范围或采样器。
+修改后的 Study 完成后，需再完成 1 个不修改策略的搜索 Study 才能再次修改；
+诊断性的 validate_pair 不计入冷却期。每次定制修改最多涉及两个参数，
+数值区间宽度每次最多放大或缩小两倍，且至少保留外层宽度的 15%；
+对数参数在对数坐标中计算宽度。预定义 global_explore 是明确的全域恢复操作，
+也受观察量和冷却期约束。模型必须引用真实 trial ID，说明假设和预期效果。
+
+GP 使用 Optuna GPSampler，依赖环境中的 Optuna、PyTorch 和 SciPy；缺少依赖时
+不会提供该决策选项。切换前必须已有至少 5 个位于目标范围、目标初始预算的不同配置结果，
+模型从兼容历史重建，候选批量固定为 1；训练晋级结果不会混入不同预算的 GP 拟合。
+在离散或受约束区域重复提议达到上限时，会发出警告并用随机探索补足。
+GP 的 CPU 拟合会增加整体墙钟耗时，不能假定它总比 TPE 好。
+
+新配置最多 6 个 Study，第一轮 SH 为 6→2→1，Campaign 总训练次数仍为 39，
+GPU 上限仍为 96 小时，验证补充仍最多占用其中 4 次。6 是轮数上限，
+不是必跑轮数：资源耗尽、停止决策和完整晋级配额约束都可能提前结束。
+旧的三轮配置保留，以便复现实验。
+
+`continuation_decision` 保存原始证据、模型提议、回退原因及实际执行计划；
+`adaptation_outcome` 保存修改后的范围、采样器、试验 ID 和同确认预算的指标变化。
+这些变化是观测结果，不是因果效应或统计显著性结论。恢复运行读取已持久化决策、
+历史和冷却状态，不重复已完成的训练。未启用 `campaign_adaptation` 的任务保持原接口。

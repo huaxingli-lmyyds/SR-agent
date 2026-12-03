@@ -23,6 +23,11 @@ def preview_plan(context, budget):
     initial = budget.get("initial_trial_count") or HPOAgent._default_initial_trial_count(strategy, budgets, search_limit)
     promotions = (budget.get("promotion_limits") or HPOAgent._default_promotion_limits(initial, budgets, budget.get("reduction_factor", 3))) if strategy == "successive_halving" else []
     return {"dry_run": True, "search_runs_per_study_cap": search_limit,
+        "max_studies": studies,
+        "validation_max_runs": context.get("validation_max_runs", 0),
+        "next_study_plan_ids": list(context.get("next_study_plans") or {}),
+        "campaign_adaptation": context.get("campaign_adaptation"),
+        "allowed_search_space": context.get("allowed_search_space", context.get("search_space")),
         "search_total_cap": campaign.max_total_training_runs-confirmation["reserved_runs"],
         "initial_candidates": initial, "promotion_limits": promotions,
         "budgets": [b.to_dict() for b in budgets], "confirmation": confirmation,

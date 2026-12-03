@@ -275,6 +275,15 @@ class OptunaTPEStrategy:
             _validate_sampled_parameter(parameter)
         _import_optuna()
 
+    @staticmethod
+    def _sampler(optuna, seed, config):
+        return optuna.samplers.TPESampler(
+            seed=seed, multivariate=bool(config.get("multivariate", False)),
+            n_startup_trials=int(config.get("n_startup_trials", 3)), constant_liar=True)
+
+    def _attempt_limit(self, count):
+        return max(100, count * 50)
+
     def suggest(
         self,
         search_space: SearchSpace,
@@ -288,12 +297,7 @@ class OptunaTPEStrategy:
     ) -> List[Dict[str, Any]]:
         optuna = _import_optuna()
         sampler_config = dict(config or {})
-        sampler = optuna.samplers.TPESampler(
-            seed=seed,
-            multivariate=bool(sampler_config.get("multivariate", False)),
-            n_startup_trials=int(sampler_config.get("n_startup_trials", 3)),
-            constant_liar=True,
-        )
+        sampler = self._sampler(optuna, seed, sampler_config)
         study = optuna.create_study(
             direction="maximize" if objective and objective.mode == "max" else "minimize",
             sampler=sampler,
@@ -321,7 +325,7 @@ class OptunaTPEStrategy:
         seen = {_signature(item) for item in (existing or [])}
         suggestions: List[Dict[str, Any]] = []
         attempts = 0
-        while len(suggestions) < count and attempts < max(100, count * 50):
+        while len(suggestions) < count and attempts < self._attempt_limit(count):
             attempts += 1
             trial = study.ask()
             candidate: Dict[str, Any] = {}
@@ -340,7 +344,33 @@ class OptunaTPEStrategy:
                 continue
             seen.add(signature)
             suggestions.append(candidate)
+        if self.strategy_name == "gp" and len(suggestions) < count:
+            import warnings
+            warnings.warn("GP proposal rejection limit reached; filling remaining slots with random exploration", RuntimeWarning)
+            suggestions.extend(RandomSearchStrategy().suggest(search_space, count - len(suggestions),
+                seed=seed + attempts, existing=[*(existing or []), *suggestions]))
         return suggestions
+
+
+class OptunaGPStrategy(OptunaTPEStrategy):
+    """Refit a noisy GP from verified same-budget records; no cross-fidelity imputation."""
+
+    strategy_name = "gp"
+
+    @staticmethod
+    def is_available():
+        from importlib.util import find_spec
+        if not all(find_spec(name) for name in ("optuna", "torch", "scipy")):
+            return False
+        return hasattr(_import_optuna().samplers, "GPSampler")
+
+    @staticmethod
+    def _sampler(optuna, seed, config):
+        return optuna.samplers.GPSampler(seed=seed,
+            n_startup_trials=int(config.get("n_startup_trials", 5)), deterministic_objective=False)
+
+    def _attempt_limit(self, count):
+        return max(4, count * 4)
 
 
 class CandidateStrategyRegistry:
@@ -380,6 +410,7 @@ STRATEGIES.register(GridSearchStrategy())
 STRATEGIES.register(AdaptiveSearchStrategy())
 STRATEGIES.register(AgentProposalStrategy())
 STRATEGIES.register(OptunaTPEStrategy())
+STRATEGIES.register(OptunaGPStrategy())
 
 
 class SuccessiveHalvingStrategy:

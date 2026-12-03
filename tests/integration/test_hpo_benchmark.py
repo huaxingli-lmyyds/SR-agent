@@ -800,3 +800,96 @@ def test_cross_stage_mode_uses_real_scheduler_and_bounded_llm_reviews(
     )
     assert benchmark.main(["--resume", "--output-dir", str(env.output)]) == 0
     assert len(calls) == expected_calls and len(env.runner.training) == 26
+
+
+@pytest.mark.parametrize('interrupt', [False, True])
+def test_multi_study_benchmark_feedback_validation_and_resume(setup_benchmark, monkeypatch, interrupt):
+    env = setup_benchmark
+    config = benchmark.read_json(env.config)
+    config.update(max_studies=3, max_total_training_runs=24, validation_max_runs=2,
+        next_study_plans={'plan_full': {'sampler': 'tpe', 'pruner': 'none',
+            'initial_trial_count': 2, 'promotion_limits': [], 'budgets': [config['budgets'][-1]]}})
+    benchmark.write_json(env.config, config)
+    decisions = []
+    class CampaignModel:
+        def invoke(self, prompt):
+            evidence = json.loads(prompt)['context']
+            decisions.append(evidence)
+            value = {'plan_id': 'validate_pair' if len(decisions) == 1 else 'plan_full',
+                'reason': 'collect missing full-budget evidence then adjust search',
+                'evidence_study_ids': [evidence['studies'][-1]['study_id']]}
+            return SimpleNamespace(content=json.dumps(value), usage_metadata={})
+    monkeypatch.setattr(AdvisoryAgentBase, 'llm', property(lambda self: CampaignModel()))
+    if interrupt:
+        # Interrupt the next decision, after the paired validation has committed.
+        original = CampaignModel.invoke
+        def invoke(self, prompt):
+            if len(decisions) == 1:
+                raise KeyboardInterrupt()
+            return original(self, prompt)
+        monkeypatch.setattr(CampaignModel, 'invoke', invoke)
+        assert benchmark.main(env.args + ['--only', 'system']) == 130
+        assert len(env.runner.training) == 10
+        monkeypatch.setattr(CampaignModel, 'invoke', original)
+        assert benchmark.main(['--resume', '--output-dir', str(env.output)]) == 0
+    else:
+        assert benchmark.main(env.args + ['--only', 'system,tpe_successive_halving,rule']) == 0
+    rows = benchmark.read_json(env.output / 'results.json')
+    system = next(r for r in rows if r['variant'] == 'system')
+    assert system['status'] == 'success', system.get('error')
+    assert system['training_runs'] == 12
+    assert system['study_count'] == 3
+    assert system['controller_degraded'] is interrupt
+    assert len(decisions) == 2
+    assert decisions[1]['studies'][-1]['validation_outcome']['observations']
+    assert 'validate_pair' not in decisions[1]['plans']
+    if not interrupt:
+        assert next(r for r in rows if r['variant'] == 'tpe_successive_halving')['training_runs'] == 24
+        assert next(r for r in rows if r['variant'] == 'rule')['training_runs'] <= 24
+    count = len(env.runner.training)
+    assert benchmark.main(['--resume', '--output-dir', str(env.output)]) == 0
+    assert len(env.runner.training) == count
+    assert all('forbidden_official_test' not in str(e['config']) for e in env.runner.evaluations)
+
+
+def test_adaptive_benchmark_audits_executed_domain_and_strong_fixed_baseline(setup_benchmark, monkeypatch):
+    from copy import deepcopy
+    env = setup_benchmark
+    config = benchmark.read_json(env.config)
+    config.update(max_studies=3, max_total_training_runs=24, campaign_adaptation={},
+                  fixed_baselines_use_allowed_space=True, sampler_config={'n_startup_trials': 5, 'multivariate': False})
+    config['allowed_search_space'] = deepcopy(config['search_space'])
+    lr = next(p for p in config['search_space']['parameters'] if p['name'] == 'lr')
+    low, high = lr['low'], lr['high']
+    lr['high'] = low + (high - low) / 2
+    benchmark.write_json(env.config, config)
+    decisions = []
+
+    class Model:
+        def invoke(self, prompt):
+            context = json.loads(prompt)['context']
+            decisions.append(context)
+            response = dict(plan_id='continue', reason='explore the observed upper boundary',
+                            evidence_study_ids=[context['studies'][-1]['study_id']])
+            if len(decisions) == 1:
+                response['adaptation'] = dict(sampler_profile='tpe_multivariate',
+                    space_changes={'lr': {'low': low, 'high': low + (high - low) * .75}},
+                    evidence_trial_ids=[context['adaptation']['top_trials'][0]['trial_id']],
+                    hypothesis='promising regions extend beyond the initial upper bound',
+                    expected_effect='improve EER with the same confirmation budget')
+            return SimpleNamespace(content=json.dumps(response), usage_metadata={})
+
+    monkeypatch.setattr(AdvisoryAgentBase, 'llm', property(lambda self: Model()))
+    assert benchmark.main(env.args + ['--only', 'system,tpe_successive_halving,rule']) == 0
+    rows = benchmark.read_json(env.output / 'results.json')
+    assert all(r['status'] == 'success' for r in rows), rows
+    system = next(r for r in rows if r['variant'] == 'system')
+    fixed = next(r for r in rows if r['variant'] == 'tpe_successive_halving')
+    assert system['study_count'] == 3 and system['training_runs'] <= 24
+    assert not system['controller_degraded']
+    assert len(decisions) == 2 and not decisions[1]['adaptation']['eligible']
+    assert next(p for p in fixed['initial_search_space']['parameters'] if p['name'] == 'lr')['high'] == high
+    assert next(p for p in system['initial_search_space']['parameters'] if p['name'] == 'lr')['high'] < high
+    count = len(env.runner.training)
+    assert benchmark.main(['--resume', '--output-dir', str(env.output)]) == 0
+    assert len(env.runner.training) == count

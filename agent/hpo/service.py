@@ -316,8 +316,9 @@ class HPOService:
         self._save_study(study)
         return study
 
+    @classmethod
     def validate_study_plan(
-        self,
+        cls,
         search_space: SearchSpace,
         objectives: List[Objective],
         budgets: List[TrialBudget],
@@ -373,15 +374,15 @@ class HPOService:
             )
         if not budgets:
             raise ValueError("study must contain at least one budget rung")
-        sampler_strategy, pruner_strategy = self._strategy_components(
+        sampler_strategy, pruner_strategy = cls._strategy_components(
             strategy,
             sampler_strategy,
             pruner_strategy,
         )
         candidate_strategy = STRATEGIES.get(sampler_strategy)
         candidate_strategy.validate(search_space)
-        self.validate_sampler_config(sampler_strategy, sampler_config)
-        if pruner_strategy not in self.available_pruners():
+        cls.validate_sampler_config(sampler_strategy, sampler_config)
+        if pruner_strategy not in cls.available_pruners():
             raise ValueError(f"unsupported HPO pruner: {pruner_strategy}")
         if pruner_strategy == "successive_halving" and len(budgets) < 2:
             raise ValueError("successive_halving pruner requires at least two budget rungs")
@@ -440,16 +441,19 @@ class HPOService:
         sampler_config: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         config = dict(sampler_config or {})
-        if sampler_strategy != "tpe":
+        if sampler_strategy not in {"tpe", "gp"}:
             if config:
                 raise ValueError(f"sampler_config is not supported by {sampler_strategy}")
             return {}
-        unknown = sorted(set(config) - {"n_startup_trials", "multivariate"})
+        allowed = {"n_startup_trials", "multivariate"} if sampler_strategy == "tpe" else {"n_startup_trials"}
+        unknown = sorted(set(config) - allowed)
         if unknown:
-            raise ValueError(f"unknown TPE sampler_config fields: {', '.join(unknown)}")
-        startup = config.get("n_startup_trials", 3)
+            raise ValueError(f"unknown {sampler_strategy.upper()} sampler_config fields: {', '.join(unknown)}")
+        startup = config.get("n_startup_trials", 3 if sampler_strategy == "tpe" else 5)
         if isinstance(startup, bool) or not isinstance(startup, int) or startup <= 0:
-            raise ValueError("TPE n_startup_trials must be a positive integer")
+            raise ValueError(f"{sampler_strategy.upper()} n_startup_trials must be a positive integer")
+        if sampler_strategy == "gp":
+            return {"n_startup_trials": startup}
         multivariate = config.get("multivariate", False)
         if not isinstance(multivariate, bool):
             raise ValueError("TPE multivariate must be boolean")
@@ -497,7 +501,9 @@ class HPOService:
             )
             if reason is None:
                 try:
-                    accepted.append(trial_from_dict(item))
+                    # Compatibility was checked against this Study's first budget.
+                    # The source rung can differ after a Campaign budget change.
+                    accepted.append(replace(trial_from_dict(item), rung=0))
                     continue
                 except (KeyError, TypeError, ValueError):
                     reason = "invalid_history_record"
@@ -1023,6 +1029,8 @@ class HPOService:
     def _controller_mode(
         self, study: HPOStudy, proposal: Optional[StrategyProposal]
     ) -> str:
+        if study.scheduler_state.get("campaign_boundary_only"):
+            return "fixed"
         mode = study.controller_mode or "auto"
         if mode == "auto":
             mode = "llm" if proposal is not None else "rule"

@@ -1,11 +1,30 @@
 {
-  "task": "Choose the next Study's execution plan using confirmed quality and observed cost.",
-  "schema": {"plan_id": "continue", "evidence_study_ids": [], "reason": ""},
+  "task": "Choose and, when enabled, adapt the next Study using observed search feedback, confirmed quality and cost.",
+  "schema": {
+    "plan_id": "continue",
+    "evidence_study_ids": [],
+    "reason": ""
+  },
   "rules": [
-    "Return raw JSON with exactly plan_id, evidence_study_ids and reason. Select only a context.plans key, or stop if context.stop_allowed is true. Cite the latest observed Study ID and any other evidence used.",
-    "continue preserves the current direction; compact reduces candidate allocation while preserving final confirmation; global_explore restores the Campaign's original domain; supported_focus follows a supported local experiment for the next Study only.",
+    "Return raw JSON with plan_id, evidence_study_ids and reason. Only when context.adaptation is enabled may you add adaptation using optional_adaptation_schema. Select a context.plans key, or stop if context.stop_allowed. Cite the latest observed Study ID and other evidence used.",
+    "continue preserves the current search; compact reduces allocation; global_explore restores the declared allowed domain; supported_focus follows supported evidence. plan_* entries are prevalidated alternative training budgets, promotion quotas and pruners, effective only in the next Study.",
     "Compare confirmed objective values in the declared units and mode. Local or low-budget gains do not prove final improvement. Missing cost is unknown, not zero.",
     "Prefer compact when marginal improvement is weak or remaining resources are tight. Stop requires at least two completed comparable Studies and a non-improving latest Study. Avoid stopping on a single failed hypothesis.",
-    "Cost estimates use observed same-rung runtimes, not guarantees. Include training and evaluation cost in your reasoning. You cannot change budgets, objective, protocols, plans or resource ceilings."
-  ]
+    "Cost estimates use observed same-rung runtimes, not guarantees. Include training and evaluation cost in your reasoning. You cannot change budgets, objective, protocols, plans or resource ceilings.",
+    "validate_pair spends two runs from both the Campaign total and its validation_max_runs cap. It trains an observed anchor and an unconfirmed challenger at the frozen full budget. Missing late-budget evidence is a valid reason to request this diagnostic; proof of improvement is not required beforehand. One paired seed does not establish statistical significance.",
+    "Read validation_outcome and learning_summary across Studies. Use the evidence to revise the next plan; do not repeatedly validate the same challenger. All quality values are validation-only; never request held-out test scores.",
+    "When context.adaptation.eligible is false, omit adaptation. Minimum same-budget observations and cooldown also apply to predefined domain/sampler changes. Diagnostic validation never changes the search policy.",
+    "When eligible, you may expand, contract or shift numeric ranges, select categorical subsets, and change sampler_profile. Use only declared parameters and context.adaptation.profiles. null sampler_profile preserves the selected plan sampler; empty space_changes preserves its domain. At least one real domain or sampler change is required.",
+    "Space edits use {parameter_name: {low: number, high: number}} or {parameter_name: {choices: [...]}}. Preserve types, scales, constraints and conditions. Stay within allowed_space, max_changed_parameters and width limits; measure log-parameter widths in log coordinates. New width must be between max(global width * min_width_fraction, previous width / max_width_factor) and previous width * max_width_factor.",
+    "Use boundary_pressure, top_trials, plateau, training anomalies and resource feedback to state a falsifiable hypothesis and expected_effect. Cite observed evidence_trial_ids. Read previous adaptation_outcome; observed gains do not prove causality. Prefer a small interpretable change over changing everything.",
+    "Random supports exploration; ordinary TPE models marginals; multivariate TPE can model interactions; local perturbs the best observed configuration; GP is a noisy Gaussian-process optimizer. GP requires at least max(min_observations, n_startup_trials) distinct observations at the TARGET initial budget inside the TARGET domain, and executes sequential candidate batches. Do not count promoted trials at different budgets toward this minimum.",
+    "Choose declared plan_* options to change fidelity allocation or pruning. Adaptation cannot change objective, data split, final confirmation budget or total resource ceilings. Cost estimates before a domain change are only reference estimates."
+  ],
+  "optional_adaptation_schema": {
+    "sampler_profile": null,
+    "space_changes": {},
+    "evidence_trial_ids": [],
+    "hypothesis": "",
+    "expected_effect": ""
+  }
 }

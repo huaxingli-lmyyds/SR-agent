@@ -59,6 +59,8 @@ def merge_campaign_history(
     objective: Objective,
     pruner: str,
     limit: int = 200,
+    *,
+    include_promotions: bool = False,
 ) -> list[dict[str, Any]]:
     """Keep fidelity-compatible observations for subsequent Study samplers."""
     merged = {
@@ -69,7 +71,7 @@ def merge_campaign_history(
     }
     for trial in trials:
         if (
-            pruner == "successive_halving"
+            not include_promotions and pruner == "successive_halving"
             and int(getattr(trial, "rung", 0)) != 0
         ):
             continue

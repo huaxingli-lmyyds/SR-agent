@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from time import perf_counter
 from typing import Any
 
@@ -11,6 +10,7 @@ from agent.agents.hpo_agent import HPOAgent
 from agent.prompt import render_prompt
 from agent.agents.advisory_response import exception_diagnostics
 from agent.hpo import StrategyProposal
+from agent.hpo.campaign_protocol import within_envelope
 
 
 ALLOWED_SAMPLERS = {"random_search", "tpe", "adaptive_search"}
@@ -22,52 +22,6 @@ LOCKED_FIELDS = (
     "reduction_factor",
     "requested_pruner",
 )
-
-
-def within_envelope(proposed: dict, envelope: dict) -> bool:
-    """Allow narrowing/re-expansion within the original domain, never new domains."""
-    try:
-        original = {p["name"]: p for p in envelope["parameters"]}
-        params = proposed["parameters"]
-        if len(params) != len(original) or {p["name"] for p in params} != set(
-            original
-        ):
-            return False
-        if proposed.get("constraints", []) != envelope.get("constraints", []):
-            return False
-        for p in params:
-            base = original[p["name"]]
-            if any(
-                p.get(k, default) != base.get(k, default)
-                for k, default in (
-                    ("parameter_type", None),
-                    ("scale", "linear"),
-                    ("condition", {}),
-                )
-            ):
-                return False
-            if base["parameter_type"] == "categorical":
-                if not p.get("choices") or any(
-                    not any(
-                        type(v) is type(b) and v == b for b in base["choices"]
-                    )
-                    for v in p["choices"]
-                ):
-                    return False
-            else:
-                low, high = p["low"], p["high"]
-                if any(
-                    isinstance(v, bool)
-                    or not isinstance(v, (int, float))
-                    or not math.isfinite(v)
-                    for v in (low, high)
-                ):
-                    return False
-                if not base["low"] <= low <= high <= base["high"]:
-                    return False
-        return True
-    except (KeyError, TypeError, ValueError):
-        return False
 
 
 def constrain_proposal(
@@ -115,6 +69,7 @@ class BenchmarkHPOAgent(HPOAgent):
         envelope: dict,
         event_sink,
         hypothesis_probes: bool = False,
+        campaign_mode: bool = False,
         **kwargs,
     ):
         super().__init__(enable_llm_advisor=variant == "system", **kwargs)
@@ -122,8 +77,11 @@ class BenchmarkHPOAgent(HPOAgent):
         self.envelope = envelope
         self.event_sink = event_sink
         self.hypothesis_probes = hypothesis_probes and variant == "system"
+        self.campaign_mode = campaign_mode
 
     def _planning_proposal(self, *args, **kwargs):
+        if self.campaign_mode:
+            return StrategyProposal(action="keep_strategy", reason_codes=["shared_initial_campaign_plan"])
         raw = super()._planning_proposal(*args, **kwargs)
         restricted = constrain_proposal(raw, self.envelope, allow_hypothesis_probes=self.hypothesis_probes)
         self.event_sink(
@@ -139,7 +97,7 @@ class BenchmarkHPOAgent(HPOAgent):
         return restricted
 
     def _runtime_strategy_reviewer(self, request, campaign):
-        if self.variant != "system":
+        if self.variant != "system" or self.campaign_mode:
             return lambda study, feedback: StrategyProposal(
                 action="keep_strategy",
                 reason_codes=["benchmark_fixed_baseline"],
@@ -163,6 +121,26 @@ class BenchmarkHPOAgent(HPOAgent):
             return restricted
 
         return review
+
+    def _request_campaign_decision(self, prompt):
+        started = perf_counter()
+        event = {"kind": "campaign", "prompt": prompt}
+        try:
+            response = super()._request_campaign_decision(prompt)
+            event.update(status="success", response=response)
+            return response
+        except KeyboardInterrupt:
+            event.update(status="interrupted", error="controller interrupted during Campaign consultation")
+            raise
+        except Exception as exc:
+            event.update(status="failed", **exception_diagnostics(exc))
+            raise
+        finally:
+            event["duration_seconds"] = perf_counter() - started
+            event["transport_attempts"] = list(getattr(self, "_advisor_transport_events", []))
+            self.event_sink("advisor", event)
+            self.event_sink("proposals", {"kind": "campaign", "origin": "llm",
+                "raw": event.get("response") or {"advice_error": event.get("error", "failed")}})
 
     def _request_cross_stage_proposal(self, prompt):
         with self._advisory_session():

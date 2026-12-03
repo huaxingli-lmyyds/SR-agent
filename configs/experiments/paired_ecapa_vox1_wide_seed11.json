@@ -1,0 +1,53 @@
+{
+  "model_family": "ecapa_tdnn",
+  "train_config": "configs/train_ecapa_tdnn_vox1_full.yaml",
+  "validation_config": "configs/verification_ecapa_vox1_full.yaml",
+  "runner": "speechbrain",
+  "implementation": "speechbrain",
+  "model_name": "GLM-4.7",
+  "temperature": 0.0,
+  "seeds": [11],
+  "variants": ["tpe_successive_halving", "system"],
+  "data_prep_seed": 0,
+  "full_epochs": 18,
+  "full_trials": 12,
+  "sh_initial_trials": 8,
+  "promotion_limits": [3, 1],
+  "budgets": [
+    {"stage": "screen", "epochs": 2, "data_fraction": 1.0, "max_duration_seconds": 14400},
+    {"stage": "promote", "epochs": 6, "data_fraction": 1.0, "max_duration_seconds": 43200},
+    {"stage": "full", "epochs": 18, "data_fraction": 1.0, "max_duration_seconds": 115200}
+  ],
+  "candidate_batch_size": 4,
+  "n_startup_trials": 8,
+  "sampler_config": {"n_startup_trials": 8, "multivariate": false},
+  "max_retries": 0,
+  "device": "cuda:0",
+  "ddp_devices": [0, 1, 2, 3],
+  "distributed_backend": "nccl",
+  "parallel_ddp": true,
+  "batch_size_semantics": "per_device",
+  "lr_half_cycle_steps": 1282,
+  "precision": "bf16",
+  "eval_precision": "fp32",
+  "search_space": {
+    "parameters": [
+      {"name": "lr", "parameter_type": "float", "low": 0.0002, "high": 0.006, "scale": "log"},
+      {"name": "margin", "parameter_type": "float", "low": 0.1, "high": 0.4},
+      {"name": "weight_decay", "parameter_type": "float", "low": 1e-7, "high": 1e-4, "scale": "log"},
+      {"name": "batch_size", "parameter_type": "categorical", "choices": [16, 24, 32]},
+      {"name": "sentence_len", "parameter_type": "categorical", "choices": [2.0, 3.0, 4.0]}
+    ],
+    "constraints": []
+  },
+  "max_studies": 6,
+  "max_total_training_runs": 72,
+  "matched_study_allocation": true,
+  "max_gpu_hours": 768,
+  "max_wall_seconds": 691200,
+  "campaign_adaptation": {
+    "min_observations": 8, "cooldown_studies": 1, "max_changed_parameters": 2,
+    "min_width_fraction": 0.15, "max_width_factor": 2,
+    "sampler_profiles": ["random", "tpe", "tpe_multivariate", "gp", "local"]
+  }
+}

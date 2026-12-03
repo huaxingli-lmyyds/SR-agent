@@ -296,6 +296,22 @@ def test_parallel_gpu_assignment_is_frozen(tmp_path, monkeypatch):
         benchmark.verify_frozen(plan, tmp_path)
 
 
+def test_ddp_lock_reserves_each_rank_and_releases_after_conflict(tmp_path, monkeypatch):
+    monkeypatch.setattr(benchmark.tempfile, "gettempdir", lambda: str(tmp_path))
+    uuids = [f"GPU-00000000-0000-0000-0000-{i:012d}" for i in range(5)]
+    cfg = {"parallel_ddp": True, "ddp_devices": [0, 1], "device": "cuda:0"}
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ",".join(uuids[1:3]))
+    assert benchmark.gpu_assignment(cfg) == {"physical_gpu_uuids": uuids[1:3]}
+    with benchmark.speechbrain_execution_lock(cfg):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ",".join(uuids[:2]))
+        with pytest.raises(OSError):
+            with benchmark.speechbrain_execution_lock(cfg):
+                pass
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ",".join([uuids[0], uuids[3]]))
+        with benchmark.speechbrain_execution_lock(cfg):
+            pass
+
+
 def test_isolated_snapshot_rebinds_hardcoded_artifact_paths(tmp_path):
     from agent.utils import ConfigParser
 
@@ -644,3 +660,39 @@ def test_cross_stage_advice_is_counted_separately_from_policy_keeps():
         failed["invalid_advisor_proposals"] == 1
         and failed["controller_degraded"]
     )
+
+
+def test_campaign_config_exposes_same_domain_and_caps_to_adaptive_controls():
+    cfg = benchmark.read_json(benchmark.ROOT / 'configs/experiments/campaign_ecapa_vox1.json')
+    benchmark.validate_config(cfg)
+    assert {p['name'] for p in cfg['search_space']['parameters']} == {
+        'lr', 'margin', 'weight_decay', 'batch_size', 'sentence_len'}
+    specs = [benchmark.variant_spec(cfg, v) for v in ('system', 'rule', 'tpe_successive_halving')]
+    assert all(s['max_studies'] == 3 and s['max_total_training_runs'] == 39 for s in specs)
+    assert all(s['budgets'] == specs[0]['budgets'] for s in specs)
+    cfg['next_study_plans']['plan_later_screen']['promotion_limits'] = [4, 1]
+    with pytest.raises(ValueError, match='reduction capacity'):
+        benchmark.validate_config(cfg)
+
+
+def test_campaign_decisions_count_as_real_advice():
+    result = benchmark.advisor_outcome([{'kind': 'campaign', 'status': 'success'}],
+        [{'kind': 'campaign', 'raw': {'plan_id': 'validate_pair'}}], uses_advisor=True)
+    assert result['llm_valid_proposals'] == 1
+    assert not result['controller_degraded']
+
+
+def test_adaptive_campaign_config_preserves_total_budget_and_expands_authority():
+    cfg = benchmark.read_json(benchmark.ROOT / 'configs/experiments/campaign_ecapa_vox1_adaptive.json')
+    benchmark.validate_config(cfg)
+    assert cfg['max_studies'] == 6 and cfg['max_total_training_runs'] == 39
+    assert cfg['fixed_baselines_use_allowed_space']
+    assert cfg['campaign_adaptation']['sampler_profiles'] == ['random', 'tpe', 'tpe_multivariate', 'gp', 'local']
+    for initial, outer in zip(cfg['search_space']['parameters'][:3], cfg['allowed_search_space']['parameters'][:3]):
+        assert outer['low'] < initial['low'] < initial['high'] < outer['high']
+    for variant in ('rule', 'system', 'tpe_successive_halving'):
+        spec = benchmark.variant_spec(cfg, variant)
+        assert spec['max_studies'] == 6 and spec['max_total_training_runs'] == 39
+    cfg['campaign_adaptation']['max_width_factor'] = 0
+    with pytest.raises(ValueError, match='max_width_factor'):
+        benchmark.validate_config(cfg)

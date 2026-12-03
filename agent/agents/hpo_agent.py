@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -199,7 +200,7 @@ class HPOAgent(LangGraphAgent):
             return resources.check()
         return None
 
-    def _run_workflow(self, request: AgentTaskRequest) -> AgentTaskResult:
+    def _run_workflow(self, request: AgentTaskRequest, *, continuation=None) -> AgentTaskResult:
         started_at = datetime.now()
         tracker = ExperimentTracker(self.experiments_dir)
         resume_experiment_id = request.context.get("resume_experiment_id")
@@ -217,7 +218,7 @@ class HPOAgent(LangGraphAgent):
                     "data_processing_experiment_id"
                 ),
             }
-            return self._resume_existing_study(
+            resumed = self._resume_existing_study(
                 request,
                 tracker,
                 str(resume_experiment_id),
@@ -225,6 +226,10 @@ class HPOAgent(LangGraphAgent):
                 resume_handoff,
                 started_at,
             )
+            saved = resumed.summary["campaign"].get("control_state", {}).get("request")
+            if resumed.summary.get("campaign_continuation_pending") and saved and saved["context"].get("continue_campaign_on_resume"):
+                return self._run_workflow(AgentTaskRequest(**deepcopy(saved)), continuation=resumed.summary["campaign"])
+            return resumed
         config = ConfigParser(self.config_path).load_config(resolve_references=True)
         data_handoff = resolve_data_handoff(request.context, config.get("data_folder"))
         data_folder = data_handoff["consumer_uri"]
@@ -327,10 +332,23 @@ class HPOAgent(LangGraphAgent):
             max_total_training_runs=int(request.budget.get("max_total_training_runs") or per_study_limit * max_studies),
             control_state={"original_search_space": search_space.to_dict(), "per_study_limit": per_study_limit},
         )
+        from agent.hpo.campaign_protocol import configure
+        configure(service, campaign, request.context, search_space, objectives, budgets,
+                  int(request.budget.get("candidate_batch_size", 3)))
+        if campaign.control_state.get("adaptation_policy") is not None:
+            request.context["campaign_boundary_only"] = True
+        campaign.control_state["request"] = {"action": request.action, "objective": request.objective,
+            "context": deepcopy(request.context), "budget": deepcopy(request.budget)}
         from agent.hpo.confirmation import reserve
         reserve(campaign, runtime_options, request.budget, budgets, seed=int(config.get("seed", 0)),
                 special_probes=bool(request.context.get("cross_stage_probes") or request.context.get("hypothesis_probes")))
-        self._bind_resource_budget(request, campaign)
+        if continuation is not None:
+            campaign = self._campaign_from_dict(continuation, objectives[0])
+            self._resource_campaign = campaign
+            if self._resource_budget:
+                campaign.resource_budget = self._resource_budget.snapshot()
+        else:
+            self._bind_resource_budget(request, campaign)
         confirmation_budget = budgets[-1]
         history_comparison_signature = self._confirmation_signature_from_inputs(
             objective=objectives[0],
@@ -353,7 +371,25 @@ class HPOAgent(LangGraphAgent):
             else {}
         )
         campaign_history: List[Dict[str, Any]] = []
-        for study_index in range(max_studies):
+        include_promotions = bool(request.context.get("next_study_plans") or request.context.get("validation_max_runs")
+                                  or campaign.control_state.get("adaptation_policy"))
+        if continuation is not None:
+            for summary in campaign.study_summaries:
+                previous = service.load_study(summary["experiment_id"])
+                campaign_history = self._merge_campaign_history(campaign_history,
+                    service.list_trials(previous.experiment_id), objectives[0], previous.pruner_strategy,
+                    include_promotions=include_promotions)
+                study_results.append({"experiment_id": previous.experiment_id, "study_id": previous.study_id,
+                    "status": previous.status, "trial_count": len(previous.trial_ids), "best_trial_id": previous.best_trial_id})
+            best_experiment_id = campaign.best_experiment_id
+            best_study = service.load_study(best_experiment_id)
+            best_trial = service.load_trial(best_experiment_id, str(best_study.best_trial_id))
+            if controller_mode != "fixed":
+                sampler = previous.candidate_strategy or previous.sampler_strategy
+                pruner, budgets, search_space = previous.pruner_strategy, previous.budgets, previous.search_space
+                sampler_config_state = dict(previous.sampler_config)
+                reduction_factor = previous.reduction_factor
+        for study_index in range(len(campaign.study_summaries), max_studies):
             self._check_resource_budget()
             pre_inheritance_sampler = sampler
             remaining = campaign_policy.remaining_runs(campaign)
@@ -391,9 +427,19 @@ class HPOAgent(LangGraphAgent):
                 run_limit = min(run_limit, boundary_plan["max_training_runs"])
                 base_initial_count = boundary_plan["initial_trial_count"]
                 base_promotions = list(boundary_plan["promotion_limits"])
+                pruner = boundary_plan.get("pruner", pruner)
+                if boundary_plan.get("budgets"):
+                    budgets = self._build_budgets(boundary_plan["budgets"], pruner)
+                reduction_factor = boundary_plan.get("reduction_factor", reduction_factor)
+            minimum_bracket = (len(budgets) - 1) * max(int(request.budget.get("min_completed_per_rung", 1)), 1) + 1
+            if pruner == "successive_halving" and run_limit < minimum_bracket:
+                campaign_policy._stop(campaign, "no_feasible_next_study")
+                break
             inherited_proposal = self._next_study_proposal(
                 campaign.to_dict(), controller_mode
-            ) if not boundary_plan or boundary.get("plan_id") == "continue" else None
+            ) if not boundary_plan else None
+            from agent.hpo.campaign_protocol import bound_proposal
+            inherited_proposal = bound_proposal(inherited_proposal, request.context.get("allowed_search_space"))
             inheritance_decision = None
             if inherited_proposal is not None:
                 inheritance_decision = self.decision_policy.review(
@@ -497,6 +543,8 @@ class HPOAgent(LangGraphAgent):
                 and submitted_proposal.action in self.proposal_actions
                 else inherited_proposal
             )
+            proposal = bound_proposal(proposal, request.context.get("allowed_search_space"))
+            diagnostic = (boundary_plan or {}).get("campaign_validation")
             decision = self.decision_policy.review(
                 proposal,
                 base_sampler=sampler,
@@ -588,6 +636,7 @@ class HPOAgent(LangGraphAgent):
             adopted_plan = {
                 "strategy": legacy_strategy,
                 "sampler": sampler,
+                "sampler_config": dict(sampler_config),
                 "pruner": pruner,
                 "search_space": search_space.to_dict(),
                 "budgets": [budget.to_dict() for budget in budgets],
@@ -619,6 +668,8 @@ class HPOAgent(LangGraphAgent):
                     else None
                 ),
             }
+            if boundary_plan and boundary_plan.get("candidate_batch_size") is not None:
+                adopted_plan["candidate_batch_size"] = boundary_plan["candidate_batch_size"]
             experiment_id = self._create_study_record(
                 tracker, campaign, study_index, objectives[0], data_handoff,
                 runtime_options, output, controller_mode,
@@ -639,7 +690,7 @@ class HPOAgent(LangGraphAgent):
                 promotion_limits=promotion_limits,
                 max_training_runs=run_limit,
                 min_completed_per_rung=int(request.budget.get("min_completed_per_rung", 1)),
-                warm_start_trials=campaign_history,
+                warm_start_trials=[] if diagnostic else campaign_history,
                 candidate_batch_size=adopted_plan["candidate_batch_size"],
                 sampler_config=sampler_config,
                 fallback_sampler_strategy=(
@@ -652,19 +703,30 @@ class HPOAgent(LangGraphAgent):
                     else []
                 ),
                 candidate_proposals=(
-                    proposal.candidate_proposals
-                    if proposal
-                    else []
+                    boundary_plan.get("candidate_proposals", []) if diagnostic
+                    else proposal.candidate_proposals if proposal else []
                 ),
                 proposal_id=(
                     proposal.proposal_id if proposal else None
                 ),
                 planning_decision_id=decision.decision_id,
                 controller_mode=controller_mode,
-                hypothesis_probes_enabled=request.context.get("hypothesis_probes", False),
-                cross_stage_probes_enabled=request.context.get("cross_stage_probes", False),
+                hypothesis_probes_enabled=(boundary_plan.get("hypothesis_probes", False) if boundary_plan
+                    else request.context.get("hypothesis_probes", False)),
+                cross_stage_probes_enabled=(boundary_plan.get("cross_stage_probes", False) if boundary_plan
+                    else request.context.get("cross_stage_probes", False)),
                 random_seed=int(request.context.get("hpo_seed", config.get("seed", 0)) or 0) + study_index,
             )
+            if diagnostic:
+                study.scheduler_state["campaign_validation"] = deepcopy(diagnostic)
+            else:
+                campaign.control_state["last_search_experiment_id"] = experiment_id
+            if diagnostic or request.context.get("campaign_boundary_only"):
+                study.scheduler_state["campaign_boundary_only"] = True
+                service._save_study(study)
+            if (boundary_plan or {}).get("campaign_adaptation"):
+                study.scheduler_state["campaign_adaptation"] = deepcopy(boundary_plan["campaign_adaptation"])
+                service._save_study(study)
             campaign.control_state.setdefault("initial_trial_count", initial_count)
             campaign.control_state.setdefault("promotion_limits", promotion_limits)
             if boundary_plan:
@@ -672,6 +734,7 @@ class HPOAgent(LangGraphAgent):
                                 actual_plan={key: adopted_plan[key] for key in (
                                     "sampler", "pruner", "search_space", "budgets", "max_training_runs",
                                     "initial_trial_count", "promotion_limits",
+                                    "sampler_config", "candidate_batch_size",
                                 )})
             confirmation_signature = study_confirmation_signature(study)
             if not campaign.confirmation_signature:
@@ -753,8 +816,8 @@ class HPOAgent(LangGraphAgent):
                 service, self._trial_executor(experiment_id, data_folder, runtime_options),
                 resource_budget=self._resource_budget,
                 retry_policy=RetryPolicy(int(request.budget.get("max_retries", 1))),
-                strategy_reviewer=self._runtime_strategy_reviewer(request, campaign),
-                cross_stage_reviewer=self._cross_stage_reviewer(request),
+                strategy_reviewer=None if diagnostic else self._runtime_strategy_reviewer(request, campaign),
+                cross_stage_reviewer=None if diagnostic else self._cross_stage_reviewer(request),
                 review_interval_trials=int(request.budget.get("strategy_review_interval_trials", 3)),
             ).run(study)
             if scheduled.study.status != "completed":
@@ -796,10 +859,14 @@ class HPOAgent(LangGraphAgent):
             campaign.study_summaries[-1]["warm_start_trial_count"] = len(scheduled.study.warm_start_trials)
             campaign.study_summaries[-1]["learning_summary"] = self._study_learning_summary(scheduled.study, current_best, objectives[0])
             campaign.study_summaries[-1]["next_study_proposal"] = scheduled.study.next_study_proposal
+            campaign_control.record_validation(campaign.study_summaries[-1], scheduled.study, scheduled.trials)
+            from agent.hpo.campaign_adaptation import record_outcome
+            record_outcome(campaign.study_summaries[-1], scheduled.study, scheduled.trials)
             study_feedback = HPOFeedbackAnalyzer().analyze(
                 scheduled.study,
                 scheduled.trials,
             )
+            campaign.study_summaries[-1]["feedback_summary"] = campaign_control.feedback_summary(study_feedback)
             campaign.study_summaries[-1]["resource_summary"] = {
                 "training_control": study_feedback.get("training_control") or {},
                 "failure_rate": study_feedback.get("failure_rate"),
@@ -812,6 +879,7 @@ class HPOAgent(LangGraphAgent):
                 scheduled.trials,
                 objectives[0],
                 scheduled.study.pruner_strategy or "none",
+                include_promotions=include_promotions,
             )
             campaign.study_summaries[-1]["campaign_history_count"] = len(campaign_history)
             study_results.append({"experiment_id": experiment_id, "study_id": scheduled.study.study_id, "status": scheduled.study.status, "trial_count": len(scheduled.trials), "best_trial_id": scheduled.study.best_trial_id})
@@ -1208,8 +1276,13 @@ class HPOAgent(LangGraphAgent):
             ),
             "next_study_proposal": scheduled.study.next_study_proposal,
         })
+        campaign_control.record_validation(summary, scheduled.study, scheduled.trials)
+        from agent.hpo.campaign_adaptation import record_outcome
+        record_outcome(summary, scheduled.study, scheduled.trials)
+        study_feedback = HPOFeedbackAnalyzer().analyze(scheduled.study, scheduled.trials)
+        summary["feedback_summary"] = campaign_control.feedback_summary(study_feedback)
         summary["resource_summary"] = {
-            key: value for key, value in HPOFeedbackAnalyzer().analyze(scheduled.study, scheduled.trials).items()
+            key: value for key, value in study_feedback.items()
             if key in {"failure_rate", "failure_clusters", "cost_summary", "rung_summaries"}
         }
         self._review_campaign_boundary(tracker, service, scheduled.study, campaign)
@@ -1415,7 +1488,9 @@ class HPOAgent(LangGraphAgent):
             tracker.update_hpo_experiment(study.experiment_id, extensions={"optimization": {"campaign": campaign.to_dict()}})
 
         persist()
-        choice = campaign_control.rule_choice(evidence) if plans else "stop"
+        fallback = campaign_control.rule_response(evidence)
+        choice = fallback["plan_id"]
+        selected_plan = campaign_control.resolve_response(fallback, evidence)
         source, error = "rule", None
         if plans and study.controller_mode == "llm":
             from agent.hpo.consultations import request_response
@@ -1431,6 +1506,7 @@ class HPOAgent(LangGraphAgent):
                 try:
                     campaign_control.validate_response(response, evidence)
                     choice, source = response["plan_id"], "llm"
+                    selected_plan = campaign_control.resolve_response(response, evidence)
                     record["proposal"] = response
                     consultation["status"] = "applied"
                 except (ValueError, KeyError, TypeError) as exc:
@@ -1439,7 +1515,9 @@ class HPOAgent(LangGraphAgent):
             else:
                 error = "consultation attempts exhausted; deterministic fallback"
         record.update(status="decided", plan_id=choice, source=source, error=error,
-                      plan=plans.get(choice), applied=(choice == "stop"))
+                      plan=selected_plan, applied=(choice == "stop"))
+        if source == "rule":
+            record["proposal"] = fallback
         if choice == "stop":
             policy._stop(campaign, "controller_stop" if plans else "no_feasible_next_study")
         persist()
@@ -1598,13 +1676,15 @@ class HPOAgent(LangGraphAgent):
                 "reference_profile": self._reference_search_profile(self.model_family),
                 "historical_memory": memory_context,
             })
-            return self._request_strategy_proposal(
+            proposal = self._request_strategy_proposal(
                 prompt,
                 objective_metric=study.objectives[0].metric,
                 objective_mode=study.objectives[0].mode,
                 confirmation_signature=study_confirmation_signature(study),
                 error_code="runtime_proposal_parse_error",
             )
+            from agent.hpo.campaign_protocol import bound_proposal
+            return bound_proposal(proposal, request.context.get("allowed_search_space"))
         return review
 
     def _cross_stage_reviewer(self, request):

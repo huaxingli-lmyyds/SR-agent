@@ -55,6 +55,19 @@ def test_menu_preserves_cross_stage_slots_and_confirmation(setup_cross_stage):
     assert restored.control_state == campaign.control_state
 
 
+def test_matched_brackets_preserve_quotas_and_search_horizon(setup_cross_stage):
+    service, study = setup_cross_stage
+    campaign = campaign_for(study)
+    campaign.control_state["matched_study_allocation"] = True
+    plans = campaign_control.options(service, study, campaign)
+    assert plans and "compact" not in plans
+    assert all((p["initial_trial_count"], p["promotion_limits"]) == (9, [3, 1]) for p in plans.values())
+    campaign.study_summaries.append({**campaign.study_summaries[-1], "improved": False})
+    assert not campaign_control.context(service, study, campaign, plans, {})["stop_allowed"]
+    campaign.max_total_training_runs = 30
+    assert not campaign_control.options(service, study, campaign)
+
+
 @pytest.mark.parametrize(
     "bad", ["unknown_plan", "early_stop", "invented_study", "budget_override"]
 )
@@ -149,3 +162,42 @@ def test_actual_cost_feedback_uses_current_executor_fields(setup_cross_stage):
     assert cost["stages"]["training"]["observations"] == 1
     assert cost["stages"]["evaluation"]["total_duration_seconds"] == 6
     assert cost["cost_may_be_incomplete"]  # Missing GPU accounting is not free compute.
+
+
+def test_rule_uses_paired_evidence_to_delay_screening():
+    evidence = {'objective': {'mode': 'min'}, 'studies': [{'improved': True,
+        'validation_outcome': {'status': 'completed', 'challenger_minus_anchor': -0.01}}],
+        'plans': {'continue': {'budgets': [{'epochs': 1}]},
+            'plan_later': {'budgets': [{'epochs': 2}, {'epochs': 6}],
+                'pruner': 'successive_halving', 'max_training_runs': 4}}}
+    assert campaign_control.rule_choice(evidence) == 'plan_later'
+
+
+def test_runtime_domain_expansion_is_bounded():
+    from agent.hpo import StrategyProposal
+    from agent.hpo.campaign_protocol import bound_proposal
+    envelope = {'parameters': [{'name': 'lr', 'parameter_type': 'float', 'low': 0.0001, 'high': 0.01}]}
+    value = deepcopy(envelope)
+    value['parameters'][0]['high'] = 1.0
+    result = bound_proposal(StrategyProposal(action='refine_search_space', search_space=value), envelope)
+    assert result.search_space is None
+    assert result.evidence['campaign_rejected_search_space'] == 'outside_allowed_domain'
+
+
+def test_changed_initial_budget_reuses_matching_promoted_history_only(setup_cross_stage):
+    from agent.hpo import Trial, TrialBudget
+    from agent.hpo.reporting import merge_campaign_history
+    service, study = setup_cross_stage
+    study.history_context = {'protocol': 'frozen'}
+    source = Trial('source', {'lr': 0.001}, study.budgets[-1], rung=2,
+        status='completed', metrics={'eer': 0.1},
+        provenance={'history_context': study.history_context})
+    assert not merge_campaign_history([], [source], study.objectives[0], 'successive_halving')
+    study.warm_start_trials = merge_campaign_history([], [source], study.objectives[0],
+        'successive_halving', include_promotions=True)
+    study.budgets = [source.budget]
+    accepted = service.compatible_warm_start_trials(study)
+    assert len(accepted) == 1 and accepted[0].rung == 0
+    assert study.warm_start_trials[0]['rung'] == 2  # Provenance retains the original rung.
+    study.budgets = [TrialBudget('changed', epochs=source.budget.epochs + 1, data_fraction=1.0)]
+    assert service.compatible_warm_start_trials(study) == []

@@ -31,6 +31,7 @@ VARIANTS = (
     "tpe_successive_halving",
     "system",
 )
+OPTIONAL_VARIANTS = ("rule",)
 DEFAULT_CONFIG = ROOT / "configs/experiments/five_group_ecapa.json"
 SCHEMA_VERSION = 3
 
@@ -162,6 +163,20 @@ def positive_int(value, name):
 
 
 def validate_config(config):
+    if "lr_half_cycle_steps" in config:
+        positive_int(config["lr_half_cycle_steps"], "lr_half_cycle_steps")
+    if type(config.get("fixed_baselines_use_allowed_space", False)) is not bool:
+        raise ValueError("fixed_baselines_use_allowed_space must be boolean")
+    positive_int(config.get("max_studies", 1), "max_studies")
+    if config.get("max_total_training_runs") is not None:
+        positive_int(config["max_total_training_runs"], "max_total_training_runs")
+    validation_cap = config.get("validation_max_runs", 0)
+    if type(validation_cap) is not int or validation_cap < 0 or validation_cap == 1:
+        raise ValueError("validation_max_runs must be zero or an integer >= 2")
+    if (validation_cap or config.get("next_study_plans") or config.get("campaign_adaptation") is not None) and config.get("max_studies", 1) < 2:
+        raise ValueError("Campaign actions require max_studies >= 2")
+    if config.get("max_studies", 1) > 1 and (config.get("cross_stage_probes") or config.get("hypothesis_probes")):
+        raise ValueError("multi-Study comparisons use boundary decisions and validation_max_runs; disable within-Study probes")
     if type(config.get("cross_stage_probes", False)) is not bool:
         raise ValueError("cross_stage_probes must be a boolean")
     if config.get("cross_stage_probes") and config.get("hypothesis_probes"):
@@ -292,6 +307,17 @@ def validate_config(config):
                 raise ValueError("invalid search scale")
         else:
             raise ValueError(f"unsupported parameter_type: {kind}")
+    if config.get("next_study_plans") or config.get("allowed_search_space") or config.get("campaign_adaptation") is not None or "matched_study_allocation" in config:
+        from agent.hpo import HPOService, Objective, OptimizationCampaign, TrialBudget
+        from agent.hpo.campaign_protocol import configure
+        from agent.hpo.records import search_space_from_dict
+        campaign = OptimizationCampaign(Objective("eer"), control_state={
+            "per_study_limit": config["sh_initial_trials"] + sum(config["promotion_limits"])})
+        configure(HPOService, campaign, config, search_space_from_dict(space), [campaign.objective],
+                  [TrialBudget(**b) for b in budgets], config["candidate_batch_size"])
+    if config.get("sampler_config") is not None:
+        from agent.hpo import HPOService
+        HPOService.validate_sampler_config("tpe", config["sampler_config"])
 
 
 def read_pairs(path):
@@ -328,7 +354,7 @@ def read_pairs(path):
 
 def variant_spec(config, name):
     full = {**config["budgets"][-1], "stage": "full"}
-    is_sh = name in {"tpe_successive_halving", "system"}
+    is_sh = name in {"tpe_successive_halving", "system", "rule"}
     count = 1 if name == "default_parameters" else config["full_trials"]
     if is_sh:
         count = config["sh_initial_trials"]
@@ -351,6 +377,8 @@ def variant_spec(config, name):
         "max_training_runs": runs,
         "nominal_full_data_epochs": work,
         "candidate_batch_size": config["candidate_batch_size"] if is_sh else 1,
+        "max_studies": config.get("max_studies", 1),
+        "max_total_training_runs": config.get("max_total_training_runs", runs * config.get("max_studies", 1)),
     }
 
 
@@ -360,9 +388,9 @@ def build_plan(args):
     if args.seeds:
         config["seeds"] = [int(s) for s in args.seeds.split(",")]
     validate_config(config)
-    names = args.only.split(",") if args.only else list(VARIANTS)
-    if len(set(names)) != len(names) or not names or set(names) - set(VARIANTS):
-        raise ValueError(f"--only must select unique names from {VARIANTS}")
+    names = args.only.split(",") if args.only else config.get("variants", list(VARIANTS))
+    if len(set(names)) != len(names) or not names or set(names) - set(VARIANTS + OPTIONAL_VARIANTS):
+        raise ValueError(f"--only must select unique names from {VARIANTS + OPTIONAL_VARIANTS}")
     inputs = {
         "train_config": str(project_path(config["train_config"])),
         "validation_config": str(project_path(config["validation_config"])),
@@ -421,11 +449,11 @@ def build_plan(args):
             "mode": "min",
             "selection_split": "validation",
         },
-        "budget_mode": "fixed_training_quotas_not_equal_gpu_time",
+        "budget_mode": "bounded_campaign_not_equal_consumption" if config.get("max_studies", 1) > 1 else "fixed_training_quotas_not_equal_gpu_time",
         "warnings": [
             "Full-fidelity and SH groups have different work quotas; report actual cost, not an equal-GPU-time claim.",
             "This entry benchmarks the HPO subsystem on identical data, not LLM data cleaning or coordinator routing.",
-            "Only the system group uses the LLM; active agent_proposal is disabled.",
+            "Only the system group uses the LLM; multi-Study decisions select bounded plans and observed validation pairs.",
         ],
     }
 
@@ -503,9 +531,9 @@ def freeze_inputs(plan, output):
         Path(__file__).with_name("benchmark_runtime.py"),
     ]
     plan["output_root"] = str(output.resolve())
-    gpu_uuid = independent_gpu_uuid(plan["config"])
-    if gpu_uuid:
-        plan["gpu_assignment"] = {"physical_gpu_uuid": gpu_uuid}
+    assignment = gpu_assignment(plan["config"])
+    if assignment:
+        plan["gpu_assignment"] = assignment
     plan["environment"] = {
         "python": sys.version,
         "platform": platform.platform(),
@@ -555,13 +583,11 @@ def verify_frozen(plan, output, *, evaluation_gpu=None):
         raise ValueError(
             "benchmark output was moved/copied; resume only at its original output root"
         )
-    actual_gpu = independent_gpu_uuid(plan["config"])
     if evaluation_gpu is not None:
+        actual_gpu = independent_gpu_uuid(plan["config"])
         if actual_gpu is None or evaluation_gpu != actual_gpu:
             raise ValueError("evaluation GPU requires matching single-GPU parallel binding")
-    elif plan.get("gpu_assignment") != (
-        {"physical_gpu_uuid": actual_gpu} if actual_gpu else None
-    ):
+    elif plan.get("gpu_assignment") != gpu_assignment(plan["config"]):
         raise ValueError("parallel benchmark GPU assignment changed on resume")
     if plan["environment"]["packages"] != package_versions():
         raise ValueError(
@@ -780,6 +806,7 @@ def prepare_run(plan, item, run_dir):
             **read_json(Path(plan["output_root"]) / "assets.json")["overrides"],
             "verification_file": plan["training_exclusions"],
             "number_of_epochs": config["full_epochs"],
+            **({"step_size": config["lr_half_cycle_steps"]} if "lr_half_cycle_steps" in config else {}),
             "output_folder": str(run_dir / "unused_training_output"),
             **(
                 {
@@ -830,6 +857,8 @@ def run_variant(plan, item, output):
     config = plan["config"]
     spec = next(v for v in plan["variants"] if v["name"] == item["variant"])
     space = deepcopy(config["search_space"])
+    if config.get("fixed_baselines_use_allowed_space") and item["variant"] not in {"system", "rule", "default_parameters"}:
+        space = deepcopy(config.get("allowed_search_space", space))
     if item["variant"] == "default_parameters":
         defaults = ConfigParser(metadata["paths"]["train"]).load_config()
         space = {
@@ -857,10 +886,17 @@ def run_variant(plan, item, output):
             "budgets": spec["budgets"],
             "primary_metric": "eer",
             "metric_mode": "min",
-            "controller_mode": "llm" if item["variant"] == "system" else "fixed",
+            "controller_mode": "llm" if item["variant"] == "system" else "rule" if item["variant"] == "rule" else "fixed",
+            "continue_campaign_on_resume": spec.get("max_studies", 1) > 1,
+            "campaign_boundary_only": spec.get("max_studies", 1) > 1,
+            "matched_study_allocation": config.get("matched_study_allocation", False),
+            "allowed_search_space": space if item["variant"] == "default_parameters" else config.get("allowed_search_space", space),
+            "next_study_plans": config.get("next_study_plans", {}) if item["variant"] in {"system", "rule"} else {},
+            "validation_max_runs": config.get("validation_max_runs", 0) if item["variant"] in {"system", "rule"} else 0,
+            "campaign_adaptation": config.get("campaign_adaptation") if item["variant"] in {"system", "rule"} else None,
             "hypothesis_probes": config.get("hypothesis_probes", False) and item["variant"] == "system",
             "cross_stage_probes": config.get("cross_stage_probes", False) and item["variant"] == "system",
-            "sampler_config": {
+            "sampler_config": config.get("sampler_config") or {
                 "n_startup_trials": config["n_startup_trials"],
                 "multivariate": False,
             }
@@ -882,8 +918,9 @@ def run_variant(plan, item, output):
         budget={
             **{key: config[key] for key in ("max_gpu_hours", "max_wall_seconds") if config.get(key) is not None},
             "max_training_runs": spec["max_training_runs"],
-            "max_total_training_runs": spec["max_training_runs"],
-            "max_studies": 1,
+            "max_total_training_runs": spec.get("max_total_training_runs", spec["max_training_runs"]),
+            "max_studies": spec.get("max_studies", 1),
+            "campaign_patience": spec.get("max_studies", 1),
             "initial_trial_count": spec["initial_trial_count"],
             "promotion_limits": spec["promotion_limits"],
             "candidate_batch_size": spec["candidate_batch_size"],
@@ -903,16 +940,20 @@ def run_variant(plan, item, output):
     ]
     store = run_dir / "hpo"
     records = sorted(store.glob("*/experiment_record.json"))
-    if len(records) > 1:
-        raise ValueError(f"expected at most one Study in {run_dir}")
     if records:
-        request.context["resume_experiment_id"] = read_json(records[0])[
+        latest = max(records, key=lambda p: read_json(p)["timestamp"])
+        request.context["resume_experiment_id"] = read_json(latest)[
             "experiment_id"
         ]
+        # Resume reconstructs the persisted Study protocol, including a diagnostic
+        # Study's disabled within-Study probes. The Campaign blueprint is frozen.
+        request.context.pop("cross_stage_probes", None)
+        request.context.pop("hypothesis_probes", None)
     agent = BenchmarkHPOAgent(
         variant=item["variant"],
+        campaign_mode=spec.get("max_studies", 1) > 1,
         hypothesis_probes=config.get("hypothesis_probes", False),
-        envelope=config["search_space"],
+        envelope=config.get("allowed_search_space", config["search_space"]),
         event_sink=lambda name, event: append_event(run_dir, name, event),
         model_name=config.get("model_name", "GLM-4.7"),
         temperature=config.get("temperature", 0.0),
@@ -946,43 +987,50 @@ def run_variant(plan, item, output):
         "confirmation_satisfied": False,
         "training_runs": 0,
         "spec": spec,
+        "initial_search_space": space,
         "run_dir": str(run_dir),
     }
     if records:
-        record = read_json(records[0])
+        record = read_json(max(records, key=lambda p: read_json(p)["timestamp"]))
         summary["experiment_id"] = record["experiment_id"]
         service = HPOService(ExperimentTracker(store))
         study = service.load_study(record["experiment_id"])
-        trials = service.list_trials(record["experiment_id"])
-        summary["training_runs"] = service.training_runs_used(study)
+        studies = [service.load_study(read_json(p)["experiment_id"]) for p in records]
+        trials = [t for s in studies for t in service.list_trials(s.experiment_id)]
+        summary["training_runs"] = sum(service.training_runs_used(s) for s in studies)
+        summary["campaign"] = result.get("summary", {}).get("campaign")
+        summary["study_count"] = len(studies)
         summary["study_status"] = study.status
         summary["failure_guard"] = dict(study.scheduler_state.get("failure_guard") or {})
         summary["resource_budget"] = dict(
             (record.get("extensions") or {}).get("optimization", {}).get("resource_budget") or {}
         )
-        summary["strategy_reviews"] = len(study.strategy_reviews)
-        summary["search_phases"] = study.search_phases
+        summary["strategy_reviews"] = sum(len(s.strategy_reviews) for s in studies)
+        summary["search_phases"] = study.search_phases if len(studies) == 1 else [
+            {**phase, "study_id": s.study_id, "experiment_id": s.experiment_id}
+            for s in studies for phase in s.search_phases]
         from agent.hpo.hypothesis_probes import performance_summary
-        summary["hypothesis_probes"] = performance_summary(study, trials)
+        summary["hypothesis_probes"] = performance_summary(study, service.list_trials(study.experiment_id))
         from agent.hpo.cross_stage import summary as cross_stage_summary
-        summary["cross_stage"] = cross_stage_summary(study, trials)
+        summary["cross_stage"] = cross_stage_summary(study, service.list_trials(study.experiment_id))
+        adaptive = item["variant"] in {"system", "rule"} and spec.get("max_studies", 1) > 1
         if (
-            [b.to_dict() for b in study.budgets]
-            != [{"max_duration_seconds": None, **b} for b in spec["budgets"]]
-            or study.pruner_strategy != spec["pruner"]
-            or summary["training_runs"] > spec["max_training_runs"]
+            any(s.budgets[-1].to_dict() != {"max_duration_seconds": None, **spec["budgets"][-1]} for s in studies)
+            or any(service.training_runs_used(s) > spec["max_training_runs"] for s in studies)
+            or (not adaptive and any([b.to_dict() for b in s.budgets] != [{"max_duration_seconds": None, **b} for b in spec["budgets"]]
+                or s.pruner_strategy != spec["pruner"] for s in studies))
+            or summary["training_runs"] > spec.get("max_total_training_runs", spec["max_training_runs"])
+            or len(studies) > spec.get("max_studies", 1)
         ):
             raise ValueError(
                 "benchmark resource protocol was changed or exceeded"
             )
         write_json(run_dir / "trials.json", [t.to_dict() for t in trials])
-        highest = len(spec["budgets"]) - 1
         expected = spec["budgets"][-1]
         confirmed = [
             t
             for t in trials
-            if t.rung == highest
-            and t.status in {"completed", "promoted"}
+            if t.status in {"completed", "promoted"}
             and finite(t.metrics.get("eer"))
             and t.budget.epochs == expected["epochs"]
             and t.budget.data_fraction == expected["data_fraction"]
@@ -990,7 +1038,8 @@ def run_variant(plan, item, output):
         if (
             confirmed
             and result["status"] == "success"
-            and study.status == "completed"
+            and all(s.status == "completed" for s in studies)
+            and not result.get("summary", {}).get("campaign_continuation_pending")
         ):
             winner = min(
                 confirmed, key=lambda t: (t.metrics["eer"], t.trial_id)
@@ -1017,18 +1066,18 @@ def run_variant(plan, item, output):
                     "confirmation_satisfied": True,
                     "validation_eer": winner.metrics["eer"],
                     "validation_min_dcf": winner.metrics.get("min_dcf"),
+                    "experiment_id": next(s.experiment_id for s in studies if winner.trial_id in s.trial_ids),
                 }
             )
         elif not summary["error"]:
             summary["error"] = "no valid full-budget confirmation"
-        if item["variant"] != "system":
+        if item["variant"] not in {"system", "rule"}:
             if (
                 any(
-                    p["sampler"] != spec["sampler"] for p in study.search_phases
+                    p["sampler"] != spec["sampler"] for s in studies for p in s.search_phases
                 )
-                or len(study.search_phases) != 1
-                or study.search_space.to_dict()
-                != agent._resolve_search_space(space).to_dict()
+                or any(len(s.search_phases) != 1 or s.search_space.to_dict()
+                       != agent._resolve_search_space(space).to_dict() for s in studies)
             ):
                 summary.update(
                     status="failed",
@@ -1097,9 +1146,9 @@ def advisor_outcome(advisor, proposals, *, uses_advisor):
     proposals = [event for event in proposals if event.get("origin", "llm") == "llm"]
     failures = sum(event.get("status") != "success" for event in advisor)
     invalid = sum((event.get("raw") or {}).get("action") == "invalid_proposal"
-                  or event.get("kind") == "cross_stage" and bool((event.get("raw") or {}).get("advice_error"))
+                  or event.get("kind") in {"cross_stage", "campaign"} and bool((event.get("raw") or {}).get("advice_error"))
                   for event in proposals)
-    valid = sum((event.get("raw") or {}).get("action") in (
+    valid = sum(bool((event.get("raw") or {}).get("plan_id")) if event.get("kind") == "campaign" else (event.get("raw") or {}).get("action") in (
         {"keep_search", "paired_promotion", "focus_region"} if event.get("kind") == "cross_stage" else HPOAgent.proposal_actions
     ) for event in proposals)
     return {
@@ -1131,7 +1180,7 @@ def paired_efficiency(system, baseline):
 
 def summarize(results):
     grouped = {}
-    for name in VARIANTS:
+    for name in VARIANTS + OPTIONAL_VARIANTS:
         rows = [r for r in results if r["variant"] == name]
         if not rows:
             continue
@@ -1322,7 +1371,7 @@ def evaluate_test(plan, output):
             "error": payload.get("error"),
             "duration_seconds": perf_counter() - start,
             "checkpoint_sha256": winner["checkpoint_sha256"],
-            "evaluation_gpu_uuid": independent_gpu_uuid(config),
+            "evaluation_gpu_uuid": (allocation_uuids(config) or [None])[0],
             "training_gpu_assignment": plan.get("gpu_assignment"),
         }
         if result["status"] == "success" and not finite(result["eer"]):
@@ -1423,14 +1472,41 @@ def independent_gpu_uuid(config):
     return gpu_uuid
 
 
+def allocation_uuids(config):
+    """Return the ordered physical GPUs reserved by an isolated benchmark."""
+    mode = config.get("parallel_ddp", False)
+    if type(mode) is not bool:
+        raise ValueError("parallel_ddp must be a boolean")
+    if not mode:
+        gpu = independent_gpu_uuid(config)
+        return [gpu] if gpu else []
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    if (config.get("parallel_single_gpu") or config.get("device") != "cuda:0"
+            or len(visible) < 2 or config.get("ddp_devices") != list(range(len(visible)))):
+        raise ValueError("parallel_ddp requires one local DDP rank per allocated GPU")
+    if any(not token.startswith("GPU-") for token in visible):
+        raise ValueError("parallel_ddp requires full GPU UUIDs")
+    uuids = ["GPU-" + str(UUID(token[4:])) for token in visible]
+    if len(set(uuids)) != len(uuids):
+        raise ValueError("duplicate GPU in parallel_ddp assignment")
+    return uuids
+
+
+def gpu_assignment(config):
+    uuids = allocation_uuids(config)
+    if len(uuids) > 1:
+        return {"physical_gpu_uuids": uuids}
+    return {"physical_gpu_uuid": uuids[0]} if uuids else None
+
+
 @contextmanager
 def speechbrain_execution_lock(config):
     """Parallel jobs share the global gate and exclusively reserve their own GPU."""
     root = Path(tempfile.gettempdir()) / "sr-agent-speechbrain-benchmark"
-    gpu_uuid = independent_gpu_uuid(config)
+    uuids = allocation_uuids(config)
     with ExitStack() as stack:
-        stack.enter_context(exclusive_run(root, shared=gpu_uuid is not None))
-        if gpu_uuid:
+        stack.enter_context(exclusive_run(root, shared=bool(uuids)))
+        for gpu_uuid in sorted(uuids):
             stack.enter_context(exclusive_run(root / "devices" / gpu_uuid))
         yield
 

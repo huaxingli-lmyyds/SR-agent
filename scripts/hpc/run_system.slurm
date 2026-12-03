@@ -18,16 +18,19 @@ set -euo pipefail
 }
 
 shared_home=/mnt/a10/lixh26
-project=/home/lixh26/agent/SR-agent
+project=${SR_AGENT_PROJECT:-/home/lixh26/agent/SR-agent}
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONUNBUFFERED=1
+export SLURM_EXPORT_ENV=ALL
 export APPTAINERENV_SLURM_JOB_ID="$SLURM_JOB_ID"
 export APPTAINERENV_SLURM_JOB_GPUS="${SLURM_JOB_GPUS:?Missing allocated GPU identifiers}"
+export APPTAINERENV_PATH="/home/lixh26/miniconda3/envs/agent/bin:/usr/local/bin:/usr/bin:/bin"
+export APPTAINERENV_CONDA_DEFAULT_ENV=agent
+export APPTAINERENV_CONDA_PREFIX=/home/lixh26/miniconda3/envs/agent
 # Slurm sets CUDA_VISIBLE_DEVICES. Do not select a physical GPU yourself.
-exec srun apptainer exec --nv \
+exec srun /usr/bin/apptainer exec --nv \
+    --bind /usr/bin/nvidia-smi:/usr/bin/nvidia-smi:ro \
     --bind "$shared_home:/home/lixh26" \
     --pwd "$project" \
     "$SR_AGENT_SIF" \
-    bash -c 'set -euo pipefail
-        source /home/lixh26/miniconda3/etc/profile.d/conda.sh
-        conda activate agent
-        exec python -u scripts/hpc/run_system.py'
+    /home/lixh26/miniconda3/envs/agent/bin/python -u scripts/hpc/run_system.py
