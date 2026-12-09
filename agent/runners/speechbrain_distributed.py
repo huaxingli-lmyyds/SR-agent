@@ -184,7 +184,8 @@ def training_runtime_signature(options: Dict[str, Any]) -> Dict[str, Any]:
         "eval_precision": options.get("eval_precision") or "fp32",
     }
 
-    for key in ("decision_opportunities", "checkpoint_selection", "prepared_data", "training_control", "training_seed"):
+    for key in ("decision_opportunities", "checkpoint_selection", "prepared_data", "training_control",
+                "training_seed", "training_data_policy", "validation_short_seconds", "optimizer_updates", "data_selection_seed"):
         if key in options:
             signature[key] = options[key]
     from agent.hpo.execution_options import managed_enabled

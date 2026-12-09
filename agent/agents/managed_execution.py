@@ -3,7 +3,7 @@ import json
 from hashlib import sha256
 from pathlib import Path
 
-from agent.agents.hpo_execution import TrialExecutor
+from agent.agents.hpo_execution import TrialExecutor, loader_evidence, verification_evidence
 from agent.hpo.service import HPOService
 from agent.utils import ExperimentTracker
 from agent.runners.checkpoint_selection import choose
@@ -54,6 +54,9 @@ class ManagedTrialExecutor(TrialExecutor):
                 "continuation_json": json.dumps(continuation),
                 "frozen_data_json": json.dumps(options["frozen_data"]) if options.get("frozen_data") else None,
                 "prepared_data_json": json.dumps(options["prepared_data"]) if options.get("prepared_data") else None,
+                "training_data_policy": options.get("training_data_policy"),
+                "data_selection_seed": options.get("data_selection_seed"),
+                "optimizer_updates": options.get("optimizer_updates"),
                 "training_control_json": self._training_control(trial),
             }, trial, attempt)
             study = service.load_study(self.experiment_id)
@@ -84,6 +87,7 @@ class ManagedTrialExecutor(TrialExecutor):
             "checkpoint_selection": "validation_topk" if topk else "legacy",
             "evaluation": {"status": "failed", "selection_complete": False},
             "training_observation": {"epoch_data": observation.get("epoch_data", []),
+                **loader_evidence(observation.get("runtime") or {}),
                 "final_metrics": observation.get("final_metrics", {}),
                 "final_learning_rate_schedule": observation.get("runtime", {}).get("final_learning_rate_schedule", {})}}
         service.record_trial(service.load_study(self.experiment_id), trial.trial_id, status="running", cost=cost)
@@ -98,12 +102,15 @@ class ManagedTrialExecutor(TrialExecutor):
             }, trial, attempt)
             metrics = {k:v for values in (result.get("metrics") or {}).values() for k,v in values.items()}
             row.update(status=result.get("status"), metrics=metrics, error=result.get("error"),
+                       verification_evidence=verification_evidence(result),
                        artifacts=result.get("artifacts", []))
             service.record_trial(service.load_study(self.experiment_id), trial.trial_id, status="running", cost=cost)
             if result.get("status") != "success":
+                cost["evaluated_checkpoint"] = row["path"]
                 return {"status": "failed", "stage": "evaluation", "error": result.get("error"), "cost": cost}
         selected = choose(rows, study.objectives[0].metric, study.objectives[0].mode)
         cost["evaluated_checkpoint"] = selected["path"]
+        cost.update(selected.get("verification_evidence") or {})
         cost["training_observation"]["selected_checkpoint"] = selected.get("observation", {})
         cost["evaluation"] = {"status": "success", "selection_complete": True}
         return {"status": "success", "stage": "evaluation", "metrics": selected["metrics"], "cost": cost,

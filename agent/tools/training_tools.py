@@ -61,7 +61,10 @@ def TrainModel(config_path: Optional[str] = None,
                continuation_json: Optional[str] = None,
                frozen_data_json: Optional[str] = None,
                prepared_data_json: Optional[str] = None,
-               training_control_json: Optional[str] = None) -> str:
+               training_control_json: Optional[str] = None,
+               training_data_policy: Optional[str] = None,
+               data_selection_seed: Optional[int] = None,
+               optimizer_updates: Optional[int] = None) -> str:
     """
     通过注册的模型、任务和 Runner 适配器执行训练。
     训练完成后会自动保存实验记录，包括配置、指标和产物。
@@ -231,6 +234,27 @@ def TrainModel(config_path: Optional[str] = None,
         if checkpoint_selection not in {"legacy", "validation_topk"}:
             raise ValueError("unknown checkpoint selection protocol")
         overrides.update(trial_parameters)
+        if optimizer_updates is not None:
+            if type(optimizer_updates) is not int or optimizer_updates < 1 or runner_name != "speechbrain":
+                raise ValueError("optimizer_updates requires a positive integer and SpeechBrain")
+            overrides["_required_optimizer_updates"] = optimizer_updates
+        selected_policy = overrides.pop("training_data_policy", training_data_policy)
+        if training_data_policy is not None and selected_policy != training_data_policy:
+            raise ValueError("candidate conflicts with frozen training data policy")
+        training_data_policy = selected_policy
+        if "augmentation_policy" in trial_parameters:
+            policy = overrides.pop("augmentation_policy")
+            if runner_name != "speechbrain" or policy not in {"recipe", "noise", "reverb"}:
+                raise ValueError("unsupported augmentation policy or runner")
+            overrides["_augmentation_policy"] = policy
+        if training_data_policy is not None:
+            if runner_name != "speechbrain" or training_data_policy not in {"full", "random_half", "coverage_half"}:
+                raise ValueError("unsupported training data policy or runner")
+            overrides["_training_data_policy"] = training_data_policy
+            if data_selection_seed is not None:
+                if type(data_selection_seed) is not int or data_selection_seed < 0:
+                    raise ValueError("data_selection_seed must be a nonnegative integer")
+                overrides["_data_selection_seed"] = data_selection_seed
         if checkpoint_selection != "legacy":
             overrides["_hpo_checkpoint_selection"] = checkpoint_selection
         if trial_budget.get("epochs") is not None:
@@ -268,11 +292,14 @@ def TrainModel(config_path: Optional[str] = None,
         if frozen_data_json:
             from agent.hpo.protocol import file_sha256
             frozen = json.loads(frozen_data_json)
+            if frozen.get("loader_sha256"):
+                overrides["_expected_loader_sha256"] = frozen["loader_sha256"]
             for key in ("train_annotation", "valid_annotation"):
                 item = frozen[key]
                 if file_sha256(Path(item["path"])) != item["sha256"]:
                     raise ValueError("frozen training data manifest changed")
                 overrides[key] = item["path"]
+            overrides["_expected_train_manifest"] = frozen["train_annotation"]
             overrides["skip_prep"] = True
         train_result = yield StageExecution.prepare_execution(
             "training", runner_name, config_path_str, overrides=overrides)

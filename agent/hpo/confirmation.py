@@ -131,9 +131,14 @@ def run_confirmation(agent, tracker, service, campaign, search_best, search_expe
             runtime.pop("training_seed", None)  # Confirmation grid owns the per-Trial seed.
             runtime.pop("training_control", None)  # Confirmation uses its full fixed budget.
             source_trial = service.load_trial(candidate["source_experiment"], candidate["source_trial_id"])
-            observed = source_trial.cost.get("managed_training_result", {}).get("extensions", {}).get("speechbrain", {}).get("runtime", {})
+            observed = source_trial.cost.get("training_observation") or {}
+            if not observed.get("training_manifests"):
+                observed = source_trial.cost.get("managed_training_result", {}).get("extensions", {}).get("speechbrain", {}).get("runtime", {})
             if observed.get("training_manifests"):
-                runtime["frozen_data"] = observed["training_manifests"]
+                runtime["frozen_data"] = dict(observed["training_manifests"])
+                selection = source_trial.cost.get("training_observation", {}).get("training_selection")
+                if selection:
+                    runtime["frozen_data"]["loader_sha256"] = selection["loader_sha256"]
             execution = {**source["execution"], "training_runtime_options": runtime,
                          "confirmation_source_experiment": candidate["source_experiment"]}
             if tracker.get_experiment(experiment) is None:

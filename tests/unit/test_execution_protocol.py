@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from agent.hpo.confirmation import reserve, summarize, select_candidates
@@ -118,3 +119,33 @@ def test_cumulative_ablation_preserves_frozen_protocol_and_resource_limits():
     assert [len(a["request"]["context"]["cross_stage_decisions"]) for a in per_seed] == [0, 1, 2, 3]
     assert all(arm["preview"] == per_seed[0]["preview"] for arm in per_seed)
     assert all(arm["request"]["context"]["controller_mode"] == "llm" for arm in per_seed)
+
+
+def test_system_comparison_preflight_checks_heldout_before_any_run(tmp_path, capsys, minimal_config):
+    from scripts.experiments.run_hpo_optimization_comparison import main
+    template = Path(__file__).resolve().parents[2] / "configs/experiments/system_decisions_vox1.json"
+    request = json.loads(template.read_bytes())
+    validation, heldout, exclusions = [tmp_path / name for name in ("val.txt", "test.txt", "exclude.txt")]
+    validation.write_text("1 v1/a.wav v1/b.wav\n0 v1/a.wav v2/a.wav\n")
+    heldout.write_text("1 t1/a.wav t1/b.wav\n0 t1/a.wav t2/a.wav\n")
+    exclusions.write_text(validation.read_text() + heldout.read_text())
+    request["config_path"] = str(minimal_config)
+    request["budget"]["max_gpu_hours"] = 1
+    request["context"]["data_folder"] = str(tmp_path)
+    request["context"]["runtime_options"].update(verification_config=str(minimal_config),
+        validation_pairs=str(validation), training_exclusion_pairs=str(exclusions))
+    request["heldout_test_pairs"] = str(heldout)
+    path, output = tmp_path / "request.json", tmp_path / "runs"
+    args = ["--request", str(path), "--output", str(output)]
+    path.write_text(json.dumps(request))
+    assert main([*args, "--check-inputs"]) == 0
+    assert json.loads(capsys.readouterr().out)["arms"] == 18
+    assert not output.exists()
+    exclusions.write_text(validation.read_text())
+    with pytest.raises(ValueError, match="cover all held-out"):
+        main([*args, "--execute"])
+    del request["heldout_test_pairs"]
+    path.write_text(json.dumps(request))
+    with pytest.raises(SystemExit):
+        main([*args, "--check-inputs"])
+    assert not output.exists()

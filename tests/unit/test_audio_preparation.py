@@ -13,6 +13,7 @@ import soundfile as sf
 from agent.data_processing.preparation import (
     PreparationOptions,
     cached_preparation,
+    inspect_preparation,
     prepare_audio,
     prepared_data_reference,
     validate_prepared_data,
@@ -300,3 +301,171 @@ def test_flat_audio_can_use_explicit_speaker_and_session_labels(tmp_path):
     )
     assert prepared["training_speaker_count"] == 4
     validate_prepared_data(prepared, verify_audio=True)
+
+
+def labelled_options(source, *, sessions=True, roles=True):
+    """Use non-VoxCeleb names and explicit split metadata."""
+    manifest = source / "labels.csv"
+    with manifest.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        columns = ["recording", "person"]
+        if sessions:
+            columns.append("visit")
+        if roles:
+            columns.append("partition")
+        writer.writerow(columns)
+        for path in sorted((source / "speech").rglob("*.wav")):
+            speaker = path.parent.parent.name
+            role = {"person0": "validation", "person1": "validation",
+                    "person2": "test", "person3": "test"}.get(speaker, "train")
+            if speaker == "person4" and path.parent.name == "session1":
+                role = "dev"
+            row = [path.relative_to(source / "speech").as_posix(), speaker]
+            if sessions:
+                row.append(path.parent.name)
+            if roles:
+                row.append(role)
+            writer.writerow(row)
+    return {"audio_subdir": "speech", "labels_csv": "labels.csv",
+            "path_column": "recording", "speaker_column": "person",
+            "session_column": "visit", "split_column": "partition"}
+
+
+def test_manifest_splits_custom_columns_and_cross_session_pairs_reach_workflow(tmp_path):
+    source = tmp_path / "corpus"
+    raw_audio(source / "speech")
+    options = labelled_options(source)
+    options["cross_session_positive_pairs"] = True
+    inspection = inspect_preparation(source, options)
+    assert inspection["split_source"] == "manifest"
+    assert inspection["splits"]["dev"]["recordings"] == 2
+    assert inspection["splits"]["train"]["duration_seconds"] is None
+    consulted = []
+    workflow = DataProcessingWorkflow(strategy_advisor=lambda state: consulted.append(state) or {})
+    result = workflow.run({"dataset_uri": str(source), "dataset_type": "audio",
+        "task_type": "speaker_verification", "output_path": str(tmp_path / "version.json"),
+        "requested_operations": [{"operation": "prepare_speaker_dataset", "parameters": options}]})
+    assert result["status"] == "success", result.get("error")
+    assert consulted[0]["profile"]["dataset"]["metadata"]["preparation_inspection"] == inspection
+    reference = result["published_version"]["prepared_data"]
+    protocol = validate_prepared_data(reference, verify_audio=True)
+    root = Path(reference["root"])
+    inventory = {row["utterance"]: row for row in protocol["audio"]}
+    for role in ("train", "dev", "hpo_validation", "final_test"):
+        for row in read_manifest(root, role):
+            assert inventory[row["ID"] + ".wav"]["split"] == role
+    for line in (root / "validation_pairs.txt").read_text().splitlines():
+        label, left, right = line.split()
+        if label == "1":
+            assert inventory[left]["session"] != inventory[right]["session"]
+    assert protocol["split_statistics"]["dev"]["duration_seconds"] == 1
+
+
+def test_missing_sessions_require_explicit_recording_split(tmp_path):
+    source = tmp_path / "corpus"
+    raw_audio(source / "speech")
+    options = labelled_options(source, sessions=False, roles=False)
+    with pytest.raises(ValueError, match="separate recording sessions"):
+        inspect_preparation(source, options)
+    options["dev_split_unit"] = "utterance"
+    inspection = inspect_preparation(source, options)
+    assert inspection["unknown_session_recordings"] == 32
+    prepared = prepare_audio(source, tmp_path / "prepared", options)
+    validate_prepared_data(prepared, verify_audio=True)
+
+
+def test_single_recording_speaker_remains_training_only(tmp_path):
+    source = raw_audio(tmp_path / "raw")
+    single = source / "single/session/a.wav"
+    single.parent.mkdir(parents=True)
+    sf.write(single, np.random.default_rng(1).normal(0, 0.1, 4000), 8000)
+    prepared = prepare_audio(source, tmp_path / "prepared")
+    protocol = validate_prepared_data(prepared, verify_audio=True)
+    inventory = {row["utterance"]: row for row in protocol["audio"]}
+    root = Path(prepared["root"])
+    assert any(inventory[row["ID"] + ".wav"]["source_label"] == "single"
+               for row in read_manifest(root, "train"))
+    for role in ("dev", "hpo_validation", "final_test"):
+        assert all(inventory[row["ID"] + ".wav"]["source_label"] != "single"
+                   for row in read_manifest(root, role))
+
+
+def test_explicit_split_leakage_is_rejected_before_audio_decode(tmp_path, monkeypatch):
+    source = tmp_path / "corpus"
+    raw_audio(source / "speech")
+    options = labelled_options(source)
+    labels = source / "labels.csv"
+    labels.write_text(labels.read_text().replace("person0,session1,validation", "person0,session1,test"))
+    monkeypatch.setattr(sf, "read", lambda *args, **kwargs: pytest.fail("decoded before split validation"))
+    with pytest.raises(ValueError, match="split speaker overlap"):
+        prepare_audio(source, tmp_path / "invalid", options)
+    assert not (tmp_path / "invalid").exists()
+
+
+def test_manifest_partition_changes_invalidate_preparation_cache(tmp_path):
+    source = tmp_path / "corpus"
+    raw_audio(source / "speech")
+    options = PreparationOptions.from_dict(labelled_options(source))
+    first, _ = cached_preparation(source, tmp_path / "cache", options)
+    labels = source / "labels.csv"
+    labels.write_text(labels.read_text().replace(",validation", ",TEMP").replace(",test", ",validation").replace(",TEMP", ",test"))
+    second, reused = cached_preparation(source, tmp_path / "cache", options)
+    assert not reused and first["protocol_sha256"] != second["protocol_sha256"]
+    validate_prepared_data(first, verify_audio=True)
+
+
+@pytest.mark.parametrize("contents,match", [
+    ("path,speaker_id\na.wav\n", "malformed"),
+    ("path,speaker_id,split\na.wav,a,\n", "split column"),
+    ("path,speaker_id,path\na.wav,a,a.wav\n", "duplicate column"),
+])
+def test_malformed_import_manifest_has_actionable_error(tmp_path, contents, match):
+    labels = tmp_path / "labels.csv"
+    labels.write_text(contents)
+    with pytest.raises(ValueError, match=match):
+        inspect_preparation(tmp_path, {"labels_csv": "labels.csv"})
+
+
+def test_imported_protocol_rejects_modified_frame_bounds(tmp_path):
+    root = tmp_path / "prepared"
+    prepare_audio(raw_audio(tmp_path / "raw"), root)
+    rows = read_manifest(root, "train")
+    rows[0]["stop"] = "1"
+    with (root / "train.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    path = root / "prepared_protocol.json"
+    protocol = json.loads(path.read_text())
+    protocol["files"]["train.csv"] = sha256((root / "train.csv").read_bytes()).hexdigest()
+    path.write_text(json.dumps(protocol))
+    with pytest.raises(ValueError, match="frame bounds"):
+        prepared_data_reference(root, verify_audio=True)
+
+
+def test_explicit_train_dev_session_overlap_is_rejected(tmp_path):
+    source = tmp_path / "corpus"
+    raw_audio(source / "speech")
+    options = labelled_options(source)
+    labels = source / "labels.csv"
+    text = labels.read_text().replace("person4,session1,dev", "person4,session0,dev")
+    labels.write_text(text)
+    with pytest.raises(ValueError, match="train/dev recording sessions overlap"):
+        inspect_preparation(source, options)
+
+
+def test_preparation_cli_inspects_without_decode_and_publishes(tmp_path, monkeypatch, capsys):
+    from scripts.tools.prepare_speaker_dataset import main
+
+    source = raw_audio(tmp_path / "raw")
+    arguments = ["--data-folder", str(source)]
+    with monkeypatch.context() as patch:
+        patch.setattr(sf, "read", lambda *a, **k: pytest.fail("inspection decoded audio"))
+        assert main([*arguments, "--inspect-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["inspection"]["recordings"] == 32
+    root = tmp_path / "prepared"
+    assert main([*arguments, "--output-dir", str(root)]) == 0
+    prepared_data_reference(root, verify_audio=True)
+    with pytest.raises(SystemExit) as error:
+        main([*arguments, "--output-dir", str(root)])
+    assert error.value.code == 1

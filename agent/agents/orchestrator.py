@@ -64,6 +64,7 @@ class CoordinatorAgent(AdvisoryAgentBase):
         enable_llm_advisor: bool = False,
         hpo_experiments_dir: Optional[str] = None,
         output_dir: Optional[str] = None,
+        system_diagnosis: bool = False,
     ) -> None:
         super().__init__(model_name, temperature, max_iterations, verbose)
         self.config_path = str(resolve_config_path(config_path))
@@ -96,6 +97,12 @@ class CoordinatorAgent(AdvisoryAgentBase):
             tags=["orchestration", "langgraph"],
         )
         self.registry = registry or self._build_default_registry()
+        if system_diagnosis:
+            from agent.agents.system_diagnostics import SystemDiagnosticsAgent
+            self.registry.register(AgentRegistration(
+                "system_diagnostics_agent", ("diagnose_system",),
+                lambda: SystemDiagnosticsAgent(self.hpo_experiments_dir),
+                "Diagnose recorded training, validation and budget evidence.", requires=("hpo_agent",)))
         self.completion_policy = completion_policy or CompletionPolicy(
             required_agent_types={item["agent_type"] for item in self.registry.describe()}
         )

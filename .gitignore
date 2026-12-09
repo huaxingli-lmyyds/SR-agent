@@ -16,6 +16,9 @@
 !/CONTRIBUTING.md
 !/LICENSE.md
 !/docs/AGENT_EXTENSIONS.md
+!/docs/SYSTEM_ARCHITECTURE.md
+!/docs/NEW_SPEAKER_DATASET.md
+!/docs/AUTOML_UPDATE_PLAN.md
 # Keep the version_plan1.1 delivery instructions and implementation notes.
 !/version_plan1.1/AGENTS.md
 !/version_plan1.1/ARCHITECTURE.md

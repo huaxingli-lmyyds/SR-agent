@@ -136,6 +136,15 @@ class DataProcessingWorkflow:
             if "expected_sample_rates" not in (state.get("quality_policy") or {}):
                 policy.expected_sample_rates = [prepared["sample_rate"]]
         bind_evaluation_scope(dataset, exclusion_pairs)
+        preparation = next((item for item in state.get("requested_operations") or []
+                            if item.get("operation") == "prepare_speaker_dataset"), None)
+        if preparation:
+            from .preparation import inspect_preparation
+            from .scope import validate_mutation_scope
+
+            validate_mutation_scope(dataset)
+            dataset.metadata["preparation_inspection"] = inspect_preparation(
+                dataset.source_uri, preparation.get("parameters"))
         return {"profile": profile_dataset(dataset, policy).to_dict(), "quality_policy": policy.to_dict(),
                 "hpo_feedback": normalize_feedback(state.get("hpo_feedback"), state["dataset_uri"])}
 

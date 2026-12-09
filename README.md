@@ -18,6 +18,36 @@ python scripts/experiments/run_hpo_optimization_comparison.py --request configs/
 
 正式运行时，先在配置副本中设置正数 `budget.max_gpu_hours`，核对训练数据路径、验证配对和训练排除文件，再使用该副本并添加 `--execute`。各组结果汇总在输出目录的 `comparison.json`。
 
+### 数据与训练策略联合实验
+
+在仓库根目录预览三种数据基线、规则控制、LLM 控制和关闭诊断建议的 LLM 对照。正式运行前在配置副本中设置本机路径及每组 GPU 小时上限。
+
+```bash
+python scripts/experiments/run_hpo_optimization_comparison.py --request configs/experiments/system_decisions_vox1.json --output experiment_results/system_vox1
+```
+
+在配置副本中填好路径与预算后，将下例的 `REQUEST.json` 替换为该副本。第一条命令只核验预算、数据根目录、协议与排除名单，并输出输入文件指纹。第二条命令使用相同的检查启动正式实验。最终测试配对在此处仅用于核验说话人隔离。
+
+```bash
+python scripts/experiments/run_hpo_optimization_comparison.py --request REQUEST.json --check-inputs
+python scripts/experiments/run_hpo_optimization_comparison.py --request REQUEST.json --execute --output experiment_results/system_vox1
+```
+
+该配置冻结 VoxCeleb1 训练配方。初始实验分别使用全量录音、随机半量和优先覆盖不同说话人及会话的半量。半量按唯一录音时长选择，最后一条不可拆分的录音会引入取整差。每个实验种子固定一份数据选择，确认阶段使用独立训练种子并复核同一清单。模板设置每次训练 1000 次优化器更新，可在正式实验前统一调整。训练输出目录的 `loader_*.csv` 记录传给训练加载器的候选样本，实际更新次数另见 Trial 的 `training_observation.training_recipe`。
+
+联合控制器根据验证集 EER、minDCF、短语音与常规语音的分组错误，在 Campaign 边界选择下一项实验。任一侧短于设定时长的配对划入短语音组，两组共用本次验证的总体 EER 阈值。候选动作包括改变训练数据组成、缩短裁剪、选择噪声或混响增强、重复训练，以及预算允许时用 TPE 微调学习率。规则与 LLM 共用动作菜单，决策证据、对照 Trial 和实际结果写入 Campaign 的 `continuation_decision`。汇总中的达标成本按首次达到目标的 Study 完成时刻统计，目标值和预算需在正式实验前冻结。专家全程训练和五组 HPO 对照继续使用原实验入口。
+
+### 系统诊断与验证重放
+
+在常规编排入口添加 `--system-diagnosis` 可在 HPO 后读取各 Study 的诊断结果。也可以直接检查既有实验，并为评估失败且保有 checkpoint 的 Trial 单独重跑验证。
+
+```bash
+python scripts/tools/diagnose_system.py --experiments-dir EXPERIMENTS_DIR --experiment-id EXPERIMENT_ID
+python scripts/tools/diagnose_system.py --experiments-dir EXPERIMENTS_DIR --experiment-id EXPERIMENT_ID --replay-trial TRIAL_ID --device cuda:0 --max-seconds 1800
+```
+
+重放使用已记录的验证协议及 Campaign 预算账本，结果写入该 Trial 下独立的 `evaluation/TRIAL_ID/replay_*/replay_result.json`。原始失败记录继续用于故障审计；重放只产生诊断证据。运行中的 Campaign 持有账本锁时，独立重放会被拒绝。
+
 ## Raw audio, agent extensions and training decisions
 
 Pass labelled raw recordings to the data agent with `--prepare-audio`. It creates

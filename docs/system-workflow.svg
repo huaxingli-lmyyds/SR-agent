@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="790" viewBox="0 0 1320 790" aria-labelledby="title desc" role="img">
+<title id="title">SR-agent 声纹实验工作流</title>
+<desc id="desc">主入口先完成数据处理，再启动 HPO。六组比较直接进入 HPO。训练验证产生证据，调度器据此更新批次、晋级或创建新 Study。失败由规则处理，已有 checkpoint 可独立重放。最终测试在锁模后由独立入口执行。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#47596b"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#162c3b}.t{font-size:26px;font-weight:bold}.l{font-size:20px;font-weight:bold}.s{font-size:16px}.e{fill:none;stroke:#47596b;stroke-width:2.3;marker-end:url(#arrow)}.opt{stroke-dasharray:7 5}</style>
+<rect width="1320" height="790" fill="#fff"/><text x="40" y="43" class="t">SR-agent　从实验请求到模型交付</text>
+<text x="40" y="77" class="s">实线为正常执行路径　·　虚线为可选入口、回路或异常处置</text>
+<g><rect x="40" y="108" width="290" height="72" rx="10" fill="#edf0f6" stroke="#9aafba"/><text x="56" y="137" class="l">编排入口 · main.py</text><text x="56" y="163" class="s">LangGraph 按依赖调度</text></g>
+<g><rect x="382" y="108" width="310" height="72" rx="10" fill="#eaf5f3" stroke="#9aafba"/><text x="398" y="137" class="l">数据处理智能体</text><text x="398" y="163" class="s">质量检查、发布版本与训练清单</text></g>
+<g><rect x="750" y="108" width="310" height="72" rx="10" fill="#eaf5f3" stroke="#9aafba"/><text x="766" y="137" class="l">冻结协议与资源</text><text x="766" y="163" class="s">验证配对、训练排除、目标和预算</text></g>
+<g><rect x="40" y="258" width="290" height="72" rx="10" fill="#edf0f6" stroke="#9aafba"/><text x="56" y="287" class="l">六组系统比较入口</text><text x="56" y="313" class="s">直接创建 HPOAgent</text></g>
+<g><rect x="382" y="258" width="310" height="72" rx="10" fill="#eaf5f3" stroke="#9aafba"/><text x="398" y="287" class="l">Campaign → Study</text><text x="398" y="313" class="s">控制器提案、规则校验、配置搜索器</text></g>
+<g><rect x="750" y="258" width="310" height="72" rx="10" fill="#eaf5f3" stroke="#9aafba"/><text x="766" y="287" class="l">Trial · 训练</text><text x="766" y="313" class="s">清单核验、单卡或 DDP、checkpoint</text></g>
+<g><rect x="750" y="400" width="310" height="72" rx="10" fill="#eaf5f3" stroke="#9aafba"/><text x="766" y="429" class="l">独立验证 · 单设备</text><text x="766" y="455" class="s">配对打分、EER、minDCF、分组错误</text></g>
+<g><rect x="382" y="400" width="310" height="72" rx="10" fill="#eaf5f3" stroke="#9aafba"/><text x="398" y="429" class="l">调度与证据反馈</text><text x="398" y="455" class="s">剩余预算、同档比较、故障指纹</text></g>
+<g><rect x="40" y="400" width="290" height="72" rx="10" fill="#fff2df" stroke="#9aafba"/><text x="56" y="429" class="l">故障处理</text><text x="56" y="455" class="s">熔断或恢复，保留账本和证据</text></g>
+<g><rect x="40" y="568" width="290" height="72" rx="10" fill="#fff2df" stroke="#9aafba"/><text x="56" y="597" class="l">验证重放工具</text><text x="56" y="623" class="s">使用原 checkpoint 和验证协议</text></g>
+<g><rect x="382" y="568" width="310" height="72" rx="10" fill="#eaf5f3" stroke="#9aafba"/><text x="398" y="597" class="l">确认与模型选择</text><text x="398" y="623" class="s">可选多种子确认，记录选定模型</text></g>
+<g><rect x="750" y="568" width="310" height="72" rx="10" fill="#eaf5f3" stroke="#9aafba"/><text x="766" y="597" class="l">锁模后的测试入口</text><text x="766" y="623" class="s">冻结模型，held-out 协议独立评分</text></g>
+<g><rect x="382" y="690" width="310" height="72" rx="10" fill="#eaf5f3" stroke="#9aafba"/><text x="398" y="719" class="l">外层只读诊断（可选）</text><text x="398" y="745" class="s">HPO 成功后巡检、输出诊断证据</text></g>
+<path class="e" d="M330 144H382"/><path class="e" d="M692 144H750"/><path class="e" d="M905 180V207H537V258"/><path class="e opt" d="M330 294H382"/><path class="e" d="M692 294H750"/><path class="e" d="M905 330V400"/><path class="e" d="M750 436H692"/><path class="e opt" d="M535 400V330"/><text x="550" y="373" class="s">下一批／晋级／下一 Study</text>
+<path class="e opt" d="M382 436H330"/><path class="e opt" d="M185 472V568"/><text x="198" y="520" class="s">验证失败且保留 checkpoint</text>
+<path class="e" d="M537 472V568"/><text x="555" y="525" class="s">搜索结束</text>
+<path class="e" d="M692 604H750"/><path class="e opt" d="M537 640V690"/>
+
+<text x="1100" y="280" class="s">训练与验证各自记账</text><text x="1100" y="308" class="s">内部 dev 选 checkpoint</text><text x="1100" y="430" class="s">验证反馈用于搜索</text><text x="1100" y="604" class="s">测试结果只用于报告</text>
+</svg>

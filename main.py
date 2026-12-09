@@ -35,7 +35,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.2)
     parser.add_argument("--objective", type=str, default="Improve the primary model metric")
     parser.add_argument("--prepare-audio", action="store_true", help="Prepare labelled raw audio from --data-folder into frozen training, dev, HPO validation and final-test splits.")
-    parser.add_argument("--data-preparation-json", type=_json_object, default=None, help="Preparation options: seed, fractions, sample_rate and optional labels_csv.")
+    parser.add_argument("--system-diagnosis", action="store_true", help="Run a read-only diagnostic pass after HPO.")
+    parser.add_argument("--data-preparation-json", type=_json_object, default=None, help="Preparation options: seed, fractions, sample_rate, labels_csv, audio_subdir, manifest column names, dev_split_unit and cross_session_positive_pairs.")
     parser.add_argument("--training-control-json", type=_json_object, default=None, help="Enable HPO epoch control with validated warmup, plateau and peer comparison rules.")
     parser.add_argument(
         "--strategy",
@@ -450,6 +451,7 @@ def main() -> None:
         implementation=args.implementation,
         runner=args.runner,
         enable_llm_advisor=args.enable_llm_advisor,
+        system_diagnosis=args.system_diagnosis,
         hpo_experiments_dir=args.hpo_experiments_dir,
         output_dir=args.output_dir,
     )

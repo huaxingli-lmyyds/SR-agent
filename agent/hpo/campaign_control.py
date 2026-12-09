@@ -5,8 +5,10 @@ from dataclasses import replace
 from math import ceil
 
 from agent.core.metrics import is_finite_metric
+from .diagnostics import campaign_findings
 
 from . import cross_stage
+from .joint_decisions import joint_evidence, joint_options
 from .campaign import CampaignPolicy
 from .records import search_space_from_dict
 
@@ -123,6 +125,10 @@ def options(service, study, campaign):
     }
     if global_plan != base:
         proposed["global_explore"] = global_plan
+    if state.get("joint_decisions"):
+        proposed = joint_options(study, service.list_trials(study.experiment_id), base)
+        if "tpe" not in service.available_samplers():
+            proposed.pop("refine_lr", None)
     focus = study.scheduler_state.get("cross_stage_focus")
     outcome = cross_stage.focus_outcome(
         study, service.list_trials(study.experiment_id)
@@ -224,8 +230,16 @@ def context(service, study, campaign, plans, resource_budget):
                 del plans[name]
                 break
     summaries = campaign.study_summaries
+    joint = {}
+    if campaign.control_state.get("joint_decisions"):
+        joint = joint_evidence(trials, campaign.control_state.get("diagnostic_advice", True))
+        if "diagnostics" in joint:
+            joint["diagnostics"] = campaign_findings(summaries, screened, joint["diagnostics"])
+        joint["previous_decisions"] = [{"plan_id": d["plan_id"], "outcome": d.get("outcome")}
+            for s in summaries if (d := s.get("continuation_decision")) and d.get("applied")]
     return {
         "objective": campaign.objective.to_dict(),
+        **({"joint_evidence": joint} if joint else {}),
         "best_value": campaign.best_value,
         "metric_units": study.history_context.get("metric_units", {}),
         "remaining_training_runs": CampaignPolicy.remaining_runs(campaign),
@@ -233,7 +247,7 @@ def context(service, study, campaign, plans, resource_budget):
         "plans": plans,
         "budget_screened_plans": screened,
         "estimated_confirmation_reserve": reserve,
-        "stop_allowed": len(summaries) >= 2 and not summaries[-1]["improved"],
+        "stop_allowed": len(summaries) >= 2 and (bool(joint) or not summaries[-1]["improved"]),
         "studies": [
             {
                 key: item.get(key)
@@ -284,6 +298,17 @@ def validate_response(value, evidence):
 
 def rule_choice(evidence):
     plans = evidence["plans"]
+    if "joint_evidence" in evidence:
+        previous = {d["plan_id"] for d in evidence["joint_evidence"]["previous_decisions"]}
+        for observation in evidence["joint_evidence"]["observed"]:
+            groups = (observation.get("duration_errors") or {}).get("groups") or {}
+            short, regular = groups.get("short", {}), groups.get("regular", {})
+            if (short.get("positive", 0) >= 10 and regular.get("positive", 0) >= 10
+                    and short["frr"] > regular["frr"] and "short_crop" in plans and "short_crop" not in previous):
+                return "short_crop"
+        for name in ("coverage_half", "random_half", "refine_lr", "replicate", "noise", "reverb"):
+            if name in plans and name not in previous:
+                return name
     latest = evidence["studies"][-1]
     if not latest["improved"] and "compact" in plans:
         return "compact"

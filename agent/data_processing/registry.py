@@ -82,6 +82,7 @@ class DataProcessorRegistry:
     def describe(self) -> Dict[str, Any]:
         return {
             name: {
+                "advisor_allowed": getattr(processor, "advisor_allowed", True),
                 "supported_data_types": sorted(processor.supported_data_types),
                 "parameter_schema": dict(
                     getattr(processor, "parameter_schema", {})

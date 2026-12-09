@@ -11,6 +11,17 @@ from typing import Any
 from agent.hpo.resources import CampaignResourceBudget, stage_gpu_count
 
 
+def loader_evidence(runtime):
+    return {key: runtime[key] for key in ("training_selection", "training_recipe", "training_manifests",
+                                          "prepared_protocol_sha256") if runtime.get(key) is not None}
+
+
+def verification_evidence(result):
+    execution = result.get("execution") or {}
+    return {key: execution[key] for key in ("duration_errors", "verification_config_sha256",
+                                             "verification_pairs_sha256", "metric_protocol") if key in execution}
+
+
 @dataclass
 class TrialExecutor:
     experiment_id: str
@@ -120,6 +131,9 @@ class TrialExecutor:
                         "training_exclusion_pairs"
                     ),
                     "prepared_data_json": json.dumps(runtime_options["prepared_data"]) if runtime_options.get("prepared_data") else None,
+                    "training_data_policy": runtime_options.get("training_data_policy"),
+                    "data_selection_seed": runtime_options.get("data_selection_seed"),
+                    "optimizer_updates": runtime_options.get("optimizer_updates"),
                     "training_control_json": self._training_control(trial),
                     "task_type": task_type,
                     "model_family": model_family,
@@ -243,7 +257,9 @@ class TrialExecutor:
             "cost": {
                 "attempt": attempt,
                 "evaluated_checkpoint": current_checkpoint,
+                **verification_evidence(evaluation),
                 "training_observation": {
+                    **loader_evidence(training_runtime),
                     "selected_checkpoint": ((train_result.get("extensions") or {}).get("speechbrain") or {}).get("selected_checkpoint") or {},
                     "epoch_data": (((train_result.get("extensions") or {}).get("speechbrain") or {}).get("epoch_data") or [])[-12:],
                     "final_metrics": ((train_result.get("extensions") or {}).get("speechbrain") or {}).get("final_metrics") or {},
@@ -282,6 +298,7 @@ class TrialExecutor:
                 "training_world_size": world_size,
                 "attempt_evaluation_seconds": 0.0, "attempt_evaluation_gpu_seconds": 0.0,
                 "training_observation": persisted.cost.get("training_observation", {}) if trial.cost.get("evaluation_only") else {
+                    **loader_evidence(training_runtime),
                     "epoch_data": observation.get("epoch_data", []),
                     "final_metrics": observation.get("final_metrics", {}),
                     "final_learning_rate_schedule": training_runtime.get("final_learning_rate_schedule", {})}}
@@ -317,12 +334,15 @@ class TrialExecutor:
             if status == "success" and not is_finite_metric(metrics.get(objective.metric)):
                 status, error = "failed", "invalid primary metric in checkpoint evaluation"
             row.update(status=status, metrics=metrics, error=error, artifacts=result.get("artifacts") or [],
+                       verification_evidence=verification_evidence(result),
                        seconds=duration, attempts=int(row.get("attempts", 0))+1)
             service.record_trial(study, trial.trial_id, status="running", cost=cost)
             if status != "success":
+                cost["evaluated_checkpoint"] = row["path"]
                 return {"status": "failed", "stage": "evaluation", "error": error, "cost": cost}
         best = choose(rows, objective.metric, objective.mode)
         cost["evaluated_checkpoint"] = best["path"]
+        cost.update(best.get("verification_evidence") or {})
         cost["evaluation"] = {"status": "success", "selection_complete": True}
         cost["training_observation"]["selected_checkpoint"] = best.get("observation", {})
         cost["selection_reason"] = f"best_validation_{objective.metric};earliest_epoch_tiebreak"

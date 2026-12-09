@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import re
 from typing import Any, Dict
+from agent.utils.atomic_json import write_json_atomic as _atomic_json
 
 
 def _slug(value: Any, fallback: str = "unknown") -> str:
@@ -92,13 +92,6 @@ def sync_experiment_catalog(root: Path, experiment_dir: Path, record: Dict[str, 
         if stale.resolve() != pointer_path.resolve():
             stale.unlink()
     _atomic_json(pointer_path, pointer)
-
-
-def _atomic_json(path: Path, value: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
 
 
 __all__ = ["build_version_manifest", "sync_experiment_catalog"]

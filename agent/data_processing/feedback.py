@@ -7,6 +7,19 @@ from pathlib import Path
 from typing import Any
 
 
+def training_data_alternatives(selection):
+    """Propose matched recording-selection experiments from observed loader coverage."""
+    if not selection.get("loader_sha256"):
+        return []
+    reasons = {
+        "random_half": "half the recording duration is sufficient for comparable verification accuracy",
+        "coverage_half": "speaker and session coverage preserves verification accuracy at half the recording duration",
+        "full": "additional recordings improve verification accuracy",
+    }
+    return [(policy, "training_data_policy", policy, "data_processing_agent", reason)
+            for policy, reason in reasons.items() if policy != selection.get("policy")]
+
+
 def export_hpo_feedback(study, trials, handoff):
     """Publish observations for later data tasks, without claiming data causality."""
     completed = [
@@ -32,6 +45,17 @@ def export_hpo_feedback(study, trials, handoff):
         bool(trial.cost.get("training_control")) and trial.status == "stopped"
         for trial in trials
     )
+    diagnostics = [
+        f"{len(completed)} completed/promoted trials; {stopped} stopped by internal validation rules.",
+        f"Best comparable observation is from rung {rung}; these results do not establish a data-quality cause.",
+    ]
+    selection = (best.cost.get("training_observation") or {}).get("training_selection") or {}
+    if selection:
+        diagnostics.append(f"Observed training policy {selection['policy']} with {selection.get('speakers')} speakers, "
+                           f"{selection.get('sessions')} sessions and {selection.get('audio_seconds')} seconds.")
+    for name, group in ((best.cost.get("duration_errors") or {}).get("groups") or {}).items():
+        diagnostics.append(f"{name} validation pairs: positive={group['positive']}, negative={group['negative']}, "
+                           f"FRR={group['frr']}, FAR={group['far']}.")
     return {
         "dataset_uri": handoff["consumer_uri"],
         "dataset_version": handoff.get("dataset_version"),
@@ -46,10 +70,7 @@ def export_hpo_feedback(study, trials, handoff):
             for key in ("eer", "min_dcf")
             if key in best.metrics
         },
-        "diagnostics": [
-            f"{len(completed)} completed/promoted trials; {stopped} stopped by internal validation rules.",
-            f"Best comparable observation is from rung {rung}; these results do not establish a data-quality cause.",
-        ],
+        "diagnostics": diagnostics,
     }
 
 

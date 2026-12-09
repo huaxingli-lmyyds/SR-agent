@@ -346,9 +346,12 @@ pretrainer: !new:speechbrain.utils.parameter_transfer.Pretrainer
         str(config),
         str(weights),
         str(data),
-        {"_run_opts": {"device": "cpu"}, "_hpo_max_duration_seconds": 45},
+        {"_run_opts": {"device": "cpu"}, "_hpo_max_duration_seconds": 45, "_validation_short_seconds": 1.0},
     )
     assert result["status"] == "success", result.get("error")
     assert math.isfinite(result["eer"]) and 0 <= result["eer"] <= 1
     assert math.isfinite(result["min_dcf"])
     assert len(Path(result["scores_path"]).read_text().splitlines()) == 4
+    groups = result["duration_errors"]["groups"]
+    assert groups["short"]["positive"] == groups["short"]["negative"] == 2
+    assert groups["regular"]["frr"] is None

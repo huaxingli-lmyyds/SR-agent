@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
+import pytest
 
 from agent.agents.communication import AgentTaskRequest, AgentTaskResult
 from agent.agents.coordination import AgentRegistration
@@ -13,7 +14,7 @@ from agent.data_processing.preparation import prepare_audio
 from agent.memory import MemoryService
 from agent.runners import RUNNER_ADAPTERS
 from tests.fakes import FakeRunnerAdapter
-from tests.unit.test_audio_preparation import raw_audio
+from tests.unit.test_audio_preparation import labelled_options, raw_audio
 
 
 def test_independent_data_agent_runs_publish_the_same_prepared_version(tmp_path, minimal_config):
@@ -42,10 +43,29 @@ def test_independent_data_agent_runs_publish_the_same_prepared_version(tmp_path,
     assert not (tmp_path / "other").exists()
 
 
+def test_data_agent_rejects_changed_labels_on_publication_reuse(tmp_path, minimal_config):
+    source = tmp_path / "corpus"
+    raw_audio(source / "speech")
+    options = labelled_options(source)
+    agent = DataProcessingAgent(config_path=str(minimal_config), experiments_dir=tmp_path / "data",
+                                memory_service=MemoryService(tmp_path / "memory"))
+    context = {"data_folder": str(source), "data_processing": {"prepare": options}}
+    first = agent.execute_task(AgentTaskRequest(agent.action, "prepare labelled corpus", context=context))
+    assert first.status == "success", first.error
+    labels = source / "labels.csv"
+    labels.write_text(labels.read_text().replace(",validation", ",TEMP").replace(",test", ",validation").replace(",TEMP", ",test"))
+    reused = agent.execute_task(AgentTaskRequest(agent.action, "prepare labelled corpus", context=context,
+                                               experiment_ids=first.experiment_ids))
+    assert reused.status == "failed" and "inputs changed" in reused.error
+
+
+@pytest.mark.parametrize("manifest_import", [False, True])
 def test_raw_audio_to_hpo_and_registered_evaluation_agent(
-    tmp_path, minimal_config, monkeypatch
+    tmp_path, minimal_config, monkeypatch, manifest_import
 ):
-    source = raw_audio(tmp_path / "raw")
+    source = tmp_path / "raw"
+    raw_audio(source / "speech" if manifest_import else source)
+    preparation = labelled_options(source) if manifest_import else {}
     trained, evaluated = [], []
 
     class Runner(FakeRunnerAdapter):
@@ -93,7 +113,7 @@ def test_raw_audio_to_hpo_and_registered_evaluation_agent(
     result = coordinator.run(
         context={
             "data_folder": str(source),
-            "data_processing": {"prepare": {"seed": 42}},
+            "data_processing": {"prepare": {"seed": 42, **preparation}},
             "controller_mode": "fixed",
             "strategy": "random_search",
             "search_space": {

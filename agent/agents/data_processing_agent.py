@@ -184,6 +184,17 @@ class DataProcessingAgent(LangGraphAgent):
         }
         identity = {**inputs, "advisor": self.model_name if self.enable_llm_advisor else None,
                     "temperature": self.temperature if self.enable_llm_advisor else None}
+        manifest_hashes = {}
+        for operation in requested_operations:
+            if operation.get("operation") == "prepare_speaker_dataset":
+                labels = (operation.get("parameters") or {}).get("labels_csv")
+                if labels:
+                    labels_path = Path(labels).expanduser()
+                    if not labels_path.is_absolute():
+                        labels_path = Path(data_folder) / labels_path
+                    manifest_hashes[str(labels_path.resolve())] = sha256(labels_path.read_bytes()).hexdigest()
+        if manifest_hashes:
+            identity["preparation_manifest_sha256"] = manifest_hashes
         exclusions = inputs["training_exclusion_pairs"]
         if (Path(data_folder) / "prepared_protocol.json").is_file():
             exclusions = Path(data_folder) / "training_exclusion_pairs.txt"
@@ -351,7 +362,7 @@ class DataProcessingAgent(LangGraphAgent):
         ]
         context = {
             "dataset_uri": state.get("dataset_uri"),
-            "dataset_type": state.get("dataset_type"),
+            "dataset_type": (profile.get("dataset") or {}).get("dataset_type", state.get("dataset_type")),
             "task_type": state.get("task_type"),
             "target_goal": state.get("target_goal"),
             "quality_metrics": profile.get("quality_metrics") or {},
@@ -361,6 +372,7 @@ class DataProcessingAgent(LangGraphAgent):
             },
             "hpo_feedback": state.get("hpo_feedback") or {"status": "absent"},
             "distributions": profile.get("distributions") or {},
+            "preparation_inspection": ((profile.get("dataset") or {}).get("metadata") or {}).get("preparation_inspection"),
             "issues": issues,
             "requested_operations": state.get("requested_operations") or [],
             "available_operations": PROCESSORS.describe(),

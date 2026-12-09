@@ -257,6 +257,9 @@ def RunEvaluation(
             device=device, precision=precision, eval_precision=eval_precision,
         )
         overrides = {"output_folder": str(output_folder)}
+        duration_cut = (execution.get("training_runtime_options") or {}).get("validation_short_seconds")
+        if split == "validation" and runner_name == "speechbrain" and duration_cut is not None:
+            overrides["_validation_short_seconds"] = duration_cut
         if runner_name == "speechbrain" and execution.get("training_exclusion_pairs_path"):
             overrides["_cohort_exclusions"] = execution["training_exclusion_pairs_path"]
             prepared = (execution.get("training_runtime_options") or {}).get("prepared_data")
@@ -293,6 +296,8 @@ def RunEvaluation(
             "output_folder": raw.get("output_folder") or str(output_folder),
         })
         result.error = result.error or raw.get("error")
+        if raw.get("duration_errors"):
+            result.execution["duration_errors"] = raw["duration_errors"]
         normalized_metrics = {}
         for values in result.metrics.values():
             normalized_metrics.update(values or {})

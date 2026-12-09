@@ -534,10 +534,11 @@ def run_evaluation(
                 "scores_path": None,
             }
 
-        cohort_exclusions = prepared = None
+        cohort_exclusions = prepared = short_seconds = None
         if isinstance(overrides, dict):
             overrides, override_run_opts = _runtime_options_from_overrides(overrides)
             cohort_exclusions = overrides.pop("_cohort_exclusions", None)
+            short_seconds = overrides.pop("_validation_short_seconds", None)
             prepared = overrides.pop("_prepared_data", None)
         else:
             overrides = list(overrides or [])
@@ -654,7 +655,7 @@ def run_evaluation(
         negative_scores = [float(value) for value in negative_scores]
         MetricsCalculator.validate_score_arrays(positive_scores, negative_scores)
 
-        eer, _ = verification_module.EER(
+        eer, threshold = verification_module.EER(
             torch.tensor(positive_scores), torch.tensor(negative_scores)
         )
         min_dcf, _ = verification_module.minDCF(
@@ -662,6 +663,12 @@ def run_evaluation(
         )
 
         scores_path = Path(params["output_folder"]) / "scores.txt"
+        diagnostics = {}
+        if short_seconds is not None:
+            from recipes.voxceleb.verification_groups import duration_errors
+            diagnostics["duration_errors"] = duration_errors(
+                veri_test, positive_scores, negative_scores, float(threshold), short_seconds,
+                params["enrol_data"], params["test_data"])
 
         return {
             "status": "success",
@@ -670,6 +677,7 @@ def run_evaluation(
             "min_dcf": float(min_dcf) * 100,
             "output_folder": str(params["output_folder"]),
             "scores_path": str(scores_path),
+            **diagnostics,
             "runtime": _device_runtime(torch, run_opts),
         }
     except Exception as exc:
@@ -765,16 +773,31 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
         continuation = {}
         prepared_data = None
         training_control = None
+        selection_policy = None
+        selection_seed = 2025
+        augmentation_policy = "recipe"
+        expected_loader = None
+        expected_manifest = None
+        optimizer_updates = None
         if isinstance(overrides, dict):
             normalized_overrides, run_opts = _runtime_options_from_overrides(overrides)
             data_fraction = normalized_overrides.pop("_hpo_data_fraction", None)
             checkpoint_selection = normalized_overrides.pop("_hpo_checkpoint_selection", "legacy")
             continuation = normalized_overrides.pop("_hpo_continuation", {})
             prepared_data = normalized_overrides.pop("_prepared_data", None)
+            selection_policy = normalized_overrides.pop("_training_data_policy", None)
+            selection_seed = normalized_overrides.pop("_data_selection_seed", 2025)
+            augmentation_policy = normalized_overrides.pop("_augmentation_policy", "recipe")
+            expected_loader = normalized_overrides.pop("_expected_loader_sha256", None)
+            expected_manifest = normalized_overrides.pop("_expected_train_manifest", None)
+            optimizer_updates = normalized_overrides.pop("_required_optimizer_updates", None)
             training_control = normalized_overrides.pop("_hpo_training_control", None)
             if prepared_data:
                 from agent.data_processing.preparation import prepared_training_overrides
                 normalized_overrides.update(prepared_training_overrides(prepared_data))
+                if selection_policy is not None and expected_manifest is None:
+                    path = Path(normalized_overrides["train_annotation"])
+                    expected_manifest = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
             normalized_overrides.pop("_hpo_max_duration_seconds", None)
         elif isinstance(overrides, list):
             normalized_overrides = overrides
@@ -785,6 +808,8 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
         run_opts, distributed_runtime = _distributed_runtime_from_run_opts(run_opts)
         run_opts = _resolve_run_opts(torch, run_opts)
         print(f"SR-agent SpeechBrain training run_opts: {run_opts}", flush=True)
+        if optimizer_updates is not None:
+            run_opts["optimizer_step_limit"] = optimizer_updates
 
         torch.backends.cudnn.benchmark = True
         sb.utils.distributed.ddp_init_group(run_opts)
@@ -884,6 +909,11 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
                 else:
                     prepare_module.prepare_voxceleb(**preparation_kwargs)
 
+        if expected_manifest:
+            path = Path(hparams["train_annotation"])
+            if (path.resolve() != Path(expected_manifest["path"]).resolve()
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != expected_manifest["sha256"]):
+                raise ValueError("training loader/manifest mismatch with published training annotation")
         configured_speaker_count = hparams.get("out_n_neurons")
         if configured_speaker_count is not None:
             actual_speaker_count = _training_annotation_speaker_count(
@@ -898,14 +928,35 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
         else:
             actual_speaker_count = inferred_speaker_count
 
+        if augmentation_policy in {"noise", "reverb"}:
+            from speechbrain.augment.augmenter import Augmenter
+            hparams["wav_augment"] = Augmenter(concat_original=True,
+                augmentations=[hparams[f"add_{augmentation_policy}"]])
+        elif augmentation_policy != "recipe":
+            raise ValueError(f"unknown augmentation policy: {augmentation_policy}")
         _prepare_augmentation_inputs(sb, hparams)
 
         train_data, valid_data, _ = recipe.dataio_prep(hparams)
-        if data_fraction is not None and float(data_fraction) < 1.0:
+        selection = None
+        if selection_policy is not None:
+            from agent.data_processing.training_selection import training_selection
+            from torch.utils.data import Subset
+
+            indices, selection = training_selection(
+                train_data, hparams["train_annotation"], hparams["data_folder"],
+                selection_policy, selection_seed, float(data_fraction) if data_fraction is not None else 1.0,
+                hparams["output_folder"] if distributed_runtime["rank"] == 0 else None,
+            )
+            if len(indices) < len(train_data):
+                train_data = Subset(train_data, indices)
+        elif data_fraction is not None and float(data_fraction) < 1.0:
             from torch.utils.data import Subset
 
             sample_count = max(1, int(len(train_data) * float(data_fraction)))
             train_data = Subset(train_data, range(sample_count))
+
+        if expected_loader and (not selection or selection["loader_sha256"] != expected_loader):
+            raise ValueError("training loader/manifest mismatch with confirmed search candidate")
 
         # SpeechBrain's helper already restricts filesystem writes to rank 0
         # and contains its own DDP barrier. Every rank must call it exactly once.
@@ -919,6 +970,12 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
             from .continuation_state import semantic_signature, bind_continuation
             signature = semantic_signature(config_path, normalized_overrides, hparams,
                 {**distributed_runtime, "precision": run_opts.get("precision", "fp32")}, data_fraction)
+            if selection:
+                signature["loader_sha256"] = selection["loader_sha256"]
+            if augmentation_policy != "recipe":
+                signature["augmentation_policy"] = augmentation_policy
+            if optimizer_updates is not None:
+                signature["optimizer_updates"] = optimizer_updates
             bind_continuation(hparams, continuation, signature)
         speaker_brain = recipe.SpeakerBrain(
             modules=hparams["modules"],
@@ -938,6 +995,8 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
             progressbar=progressbar_enabled(run_opts),
         )
 
+        if optimizer_updates is not None and speaker_brain.optimizer_step != optimizer_updates:
+            raise ValueError(f"incomplete optimizer update budget: {speaker_brain.optimizer_step}/{optimizer_updates}")
         train_log_path = hparams.get("train_log")
         if train_log_path:
             log_path = Path(str(train_log_path))
@@ -961,6 +1020,13 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
                 "global_batch_size": hparams.get("global_batch_size"),
                 "batch_size_per_device": hparams.get("batch_size_per_device"),
                 "training_speaker_count": actual_speaker_count,
+                **({"training_selection": selection} if selection else {}),
+                **({"prepared_protocol_sha256": prepared_data["protocol_sha256"]} if prepared_data else {}),
+                "training_recipe": {"optimizer_updates": getattr(speaker_brain, "optimizer_step", None),
+                    "sentence_len": hparams.get("sentence_len"),
+                    "augmentation_policy": augmentation_policy, "step_size": hparams.get("step_size"),
+                    "seed": hparams.get("seed"), "lr": hparams.get("lr"), "margin": hparams.get("margin"),
+                    "weight_decay": hparams.get("weight_decay")},
                 "final_learning_rate_schedule": scheduler_snapshot(hparams["lr_annealing"]),
                 "checkpoint_selection": checkpoint_selection,
                 "training_control": getattr(speaker_brain, "hpo_training_decision", {}),

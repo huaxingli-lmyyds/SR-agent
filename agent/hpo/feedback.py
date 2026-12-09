@@ -8,6 +8,7 @@ from .opportunities import enabled as opportunities_enabled
 from typing import Any, Dict, List, Optional
 
 from agent.core.metrics import is_finite_metric
+from .diagnostics import diagnose_trials
 from . import cross_stage, hypothesis_probes
 from .protocol import METRIC_PROTOCOL_ID, METRIC_UNITS
 from .contracts import HPOStudy, StrategyProposal, Trial
@@ -112,6 +113,7 @@ class HPOFeedbackAnalyzer:
             ),
             "parameter_observations": self._parameter_observations(comparable, objective.metric, objective.mode),
             "failed_trial_examples": self._failed_trial_examples(trials),
+            "system_diagnostics": diagnose_trials(trials),
             "cost_summary": self._cost_summary(trials),
             "cross_budget_diagnostics": cross_budget_diagnostics(trials, objective.metric),
         }
@@ -184,6 +186,7 @@ class HPOFeedbackAnalyzer:
             },
             "curve": HPOFeedbackAnalyzer._curve_summary(trial.intermediate_metrics),
             "training_observation": trial.cost.get("training_observation", {}),
+            "duration_errors": trial.cost.get("duration_errors"),
             "checkpoint_evaluations": trial.cost.get("checkpoint_evaluations", []),
         }
 

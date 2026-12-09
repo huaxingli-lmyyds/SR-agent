@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from time import sleep
+from time import sleep, time
 from typing import Any, Callable, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -347,8 +347,12 @@ class HPOScheduler:
         if event not in events:
             events.append(event)
         opened = failure.scope == "study" or len(ids) >= 2 or len(events) >= 3
+        now = time()
+        first_observed = previous.get("first_observed_epoch", now) if previous.get("fingerprint") == fingerprint else now
         return {
             **guard,
+            "first_observed_epoch": first_observed,
+            "detection_seconds": max(0, now - first_observed) if opened else None,
             "status": "open" if opened else "observing",
             "reason_code": (
                 "system_error" if failure.scope == "study"

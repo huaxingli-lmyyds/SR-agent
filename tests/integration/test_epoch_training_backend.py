@@ -14,8 +14,10 @@ from tests.unit.test_audio_preparation import raw_audio
 from tests.unit.test_training_control import specification
 
 
+@pytest.mark.parametrize("policy,updates", [("coverage_half", None), ("full", 2),
+                                          ("random_half", 2), ("coverage_half", 2)])
 def test_speechbrain_uses_prepared_splits_and_stops_before_budget(
-    tmp_path, minimal_config, monkeypatch
+    tmp_path, minimal_config, monkeypatch, policy, updates
 ):
     torch = pytest.importorskip("torch")
     from agent.runners.speechbrain_dependency import require_speechbrain
@@ -49,6 +51,7 @@ def test_speechbrain_uses_prepared_splits_and_stops_before_budget(
         )
 
     prepared = prepare_audio(raw_audio(tmp_path / "raw"), tmp_path / "prepared")
+    torch.manual_seed(11)
     folder = tmp_path / "training"
     folder.mkdir()
     modules = {
@@ -99,25 +102,25 @@ def test_speechbrain_uses_prepared_splits_and_stops_before_budget(
         str(minimal_config),
         {
             "_prepared_data": prepared,
+            "_training_data_policy": policy,
             "_run_opts": {"device": "cpu"},
-            "_hpo_training_control": specification(
-                min_epochs=2, patience=1, min_delta=1000
-            ),
+            **({"_required_optimizer_updates": updates} if updates else
+               {"_hpo_training_control": specification(min_epochs=2, patience=1, min_delta=1000)}),
         },
     )
     assert result["status"] == "success", result.get("error")
-    control = result["runtime"]["training_control"]
-    assert control["should_stop"] and control["epoch"] == 2
-    assert counter.current == 2 < 8
-    assert (
-        len(
-            json.loads((folder / "training_control.json").read_text())[
-                "history"
-            ]
-        )
-        == 2
-    )
+    if updates:
+        assert result["runtime"]["training_recipe"]["optimizer_updates"] == updates
+    else:
+        control = result["runtime"]["training_control"]
+        assert control["should_stop"] and control["epoch"] == 2
+        assert counter.current == 2 < 8
+        assert len(json.loads((folder / "training_control.json").read_text())["history"]) == 2
     assert result["runtime"]["training_manifests"]["train_annotation"][
         "path"
     ] == str(Path(prepared["root"]) / "train.csv")
     assert list((folder / "save").glob("CKPT*"))
+    evidence = result["runtime"]["training_selection"]
+    assert evidence["policy"] == policy
+    assert evidence["audio_seconds"] <= evidence["eligible_audio_seconds"]
+    assert Path(evidence["manifest"]).is_file()

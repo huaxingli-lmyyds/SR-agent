@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -8,6 +9,75 @@ from agent.hpo import StrategyProposal
 from agent.memory import MemoryService
 from agent.runners import RUNNER_ADAPTERS
 from tests.fakes import FakeRunnerAdapter
+
+
+@pytest.mark.parametrize("mode", ["rule", "llm"])
+def test_joint_campaign_applies_matched_data_change(campaign_run, monkeypatch, mode):
+    agent, request, _ = campaign_run
+    request.context.update(joint_decisions=True, controller_mode=mode, sampler="grid_search",
+        search_space={"parameters": [{"name": name, "parameter_type": "categorical", "choices": [value]}
+                                     for name, value in (("training_data_policy", "full"),
+                                                         ("sentence_len", 3.0), ("augmentation_policy", "recipe"))]})
+    request.budget.update(max_training_runs=1, initial_trial_count=1, max_total_training_runs=2, max_studies=2)
+    applied = []
+    def choose(prompt):
+        context = json.loads(prompt)["context"]
+        assert {"short_crop", "coverage_half", "noise", "reverb"} <= context["plans"].keys()
+        assert context["joint_evidence"]["interpretation"]["finding_index"] == 0
+        return {"plan_id": "coverage_half", "reason": "test data coverage at the same update budget",
+                "evidence_study_ids": [context["studies"][-1]["study_id"]]}
+    monkeypatch.setattr(agent, "_request_campaign_decision", choose)
+    monkeypatch.setattr(agent, "_request_json_advice", lambda *a, **k: {
+        "finding_index": 0, "explanation": "Check training coverage using the matched alternative."})
+
+    def execute(trial, attempt):
+        policy = trial.parameters["training_data_policy"]
+        applied.append(policy)
+        short = {"positive": 20, "negative": 10, "frr": .3, "far": .1}
+        regular = {**short, "frr": .1}
+        return {"status": "success", "metrics": {"eer": .2 if policy == "full" else .19},
+                "cost": {"duration_errors": {"groups": {"short": short, "regular": regular}} if mode == "llm" else {},
+                         "training_observation": {"training_selection": {"policy": policy, "loader_sha256": policy},
+                         "training_recipe": {"augmentation_policy": "recipe", "sentence_len": 3.0,
+                                             "step_size": 4, "optimizer_updates": 8, "seed": 11}}}}
+
+    monkeypatch.setattr(agent, "_trial_executor", lambda *args: execute)
+    result = agent.execute_task(request)
+    assert result.status == "success", result.error
+    assert applied == ["full", "coverage_half"]
+    decision = result.summary["campaign"]["study_summaries"][0]["continuation_decision"]
+    assert decision["plan"]["hypothesis"]["field"] == "training_data_policy"
+    assert decision["source"] == mode
+    assert decision["outcome"]["outcome"] == "observed_improvement"
+
+
+def test_diagnosis_replays_only_validation(campaign_run, monkeypatch):
+    from agent.hpo.service import HPOService
+    from agent.utils import ExperimentTracker
+    from scripts.tools.diagnose_system import replay
+    agent, request, training = campaign_run
+    runner = RUNNER_ADAPTERS["fake"]
+    original = runner.run_evaluation
+    def fail_validation(config_path, model_path, data_path, overrides):
+        # Retain the fixture checkpoint as a real trainer would.
+        Path(model_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(model_path).touch()
+        return {"status": "failed", "error": "AttributeError: broken validation loader"}
+
+    monkeypatch.setattr(runner, "run_evaluation", fail_validation)
+    request.context["controller_mode"] = "fixed"
+    request.budget.update(max_retries=0, max_studies=1)
+    result = agent.execute_task(request)
+    assert result.status == "failed"
+    count = len(training)
+    exp = agent._resource_experiment_ids[0]
+    service = HPOService(ExperimentTracker(agent.experiments_dir))
+    failed = next(t for t in service.list_trials(exp) if t.status == "failed")
+    monkeypatch.setattr(runner, "run_evaluation", original)
+    recovered = replay(agent.experiments_dir, exp, failed.trial_id, "cpu", 60)
+    assert recovered["status"] == "success", recovered["error"]
+    assert len(training) == count
+    assert service.load_trial(exp, failed.trial_id).status == "failed"
 
 
 @pytest.fixture
