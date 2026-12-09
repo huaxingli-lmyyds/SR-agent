@@ -99,7 +99,7 @@ class AutoMLExecutor:
         cost["gpu_seconds"] += outcome["seconds"] * gpu_count
         return outcome["raw"]
 
-    def _artifact(self, raw, folder):
+    def _artifact(self, raw, folder, initialization=None):
         paths = raw.get("model_paths") or []
         if not paths:
             raise ValueError("missing checkpoint artifact from current training attempt")
@@ -113,7 +113,7 @@ class AutoMLExecutor:
         if not inference:
             raise ValueError("training did not publish actual inference feature/normalization evidence")
         return {"path": str(checkpoint), "model_family": "ecapa_tdnn", "inference_spec": inference,
-                "files": files, "source": str(folder), "overlap_check": "disjoint"}
+                "files": files, "source": str(folder), "overlap_check": (initialization or {}).get("overlap_check", "disjoint")}
 
     def execute(self, action, plan, folder, grant, *, parent=None, budget):
         if action["kind"] == "hpo":
@@ -149,10 +149,10 @@ class AutoMLExecutor:
                 effective = raw.get("runtime") or {}
                 if raw["status"] != "success":
                     raise RuntimeError(raw.get("error") or "training failed")
-                artifact = self._artifact(raw, folder)
+                artifact = self._artifact(raw, folder, plan.initialization)
                 write_json_atomic(folder / "training.json", {"artifact": artifact, "effective": effective,
                                                             "cost": cost}, allow_nan=False)
-            elif action["kind"] == "replay_evaluation":
+            elif action["kind"] in {"replay_evaluation", "final_test"}:
                 artifact = parent["artifact"]
             else:
                 artifact = plan.initialization
@@ -163,7 +163,8 @@ class AutoMLExecutor:
             runtime = {key: value for key, value in self.runtime.items()
                        if key in {"device", "precision", "eval_precision"}}
             overrides = {"output_folder": str(folder / "evaluation"), "_run_opts": runtime,
-                "verification_file": str(Path(self.prepared["root"]) / "validation_pairs.txt"),
+                "verification_file": str(Path(self.prepared["root"]) /
+                                         ("final_test_pairs.txt" if action["kind"] == "final_test" else "validation_pairs.txt")),
                 "_cohort_exclusions": str(Path(self.prepared["root"]) / "training_exclusion_pairs.txt"),
                 "_prepared_data": self.prepared, "_model_initialization": artifact}
             raw = self._stage(action, stage, self.verification_config,

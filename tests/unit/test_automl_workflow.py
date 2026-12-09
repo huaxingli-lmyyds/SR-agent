@@ -15,7 +15,7 @@ class Executor:
         self.fail, self.crash = fail, crash
 
     def estimate(self, action, plan):
-        return {"actions": 1, "training_runs": int(action["kind"] != "replay_evaluation"),
+        return {"actions": 1, "training_runs": int(action["kind"] in {"train_adapt", "confirm_train", "replicate"}),
                 "evaluations": 1, "wall_seconds": 10, "gpu_seconds": 1}
 
     def execute(self, action, plan, folder, grant, **kwargs):

@@ -21,6 +21,7 @@ from agent.data_processing.preparation import (
     prepared_data_reference,
     validate_prepared_data,
 )
+from agent.hpo.resources import stage_gpu_count
 from agent.runners.automl_execution import AutoMLExecutor
 from agent.utils.atomic_json import write_json_atomic
 
@@ -53,9 +54,23 @@ def run_automl(coordinator, specification, *, resume=False, executor_factory=Non
             execution={"runner": coordinator.runner})
         write_json_atomic(run_path, {"binding": fingerprint(binding), **binding,
                                    "manage_experiment_id": coordinator._manage_experiment_id}, allow_nan=False)
+    confirmation_settings = {"seeds": [41, 43], "top_k": 1, **specification.get("confirmation", {})}
+    pretrained_only = specification.get("modes") == ["pretrained_eval"]
+    confirmation_runs = 0 if pretrained_only else len(confirmation_settings["seeds"]) * confirmation_settings["top_k"]
+    confirmation_evaluations = (confirmation_settings["top_k"] if pretrained_only else confirmation_runs) + int(confirmation_settings.get("evaluate_test", False))
+    ceilings = specification.get("stage_limits") or {"training_seconds": 3600, "evaluation_seconds": 600}
+    runtime = specification.get("runtime_options") or {"device": "cpu"}
+    required_reserve = {"actions": confirmation_evaluations, "training_runs": confirmation_runs,
+        "evaluations": confirmation_evaluations,
+        "wall_seconds": confirmation_runs * ceilings["training_seconds"] + confirmation_evaluations * ceilings["evaluation_seconds"],
+        "gpu_seconds": confirmation_runs * ceilings["training_seconds"] * stage_gpu_count(runtime, coordinator.runner)
+                       + confirmation_evaluations * ceilings["evaluation_seconds"] * stage_gpu_count(runtime, coordinator.runner, evaluation=True)}
+    reserve = specification.get("confirmation_reserve", required_reserve)
+    if any(reserve.get(key, 0) < value for key, value in required_reserve.items()):
+        raise ValueError("confirmation_reserve cannot be smaller than the frozen confirmation/test ceilings")
     budget_path = root / "budget.json"
     budget = ExperimentBudget(budget_path, limits=specification["limits"],
-                              confirmation_reserve=specification.get("confirmation_reserve"), resume=budget_path.exists())
+                              confirmation_reserve=reserve, resume=budget_path.exists())
     token = wall_deadline.set(budget.data["deadline_epoch"])
     try:
         data_path = root / "data_result.json"
@@ -98,8 +113,12 @@ def run_automl(coordinator, specification, *, resume=False, executor_factory=Non
         protocol = ComparisonProtocol(prepared["protocol_sha256"], file_fingerprint(dataset_root / "validation_pairs.txt"),
             binding["verification_config_sha256"], primary_metric=specification.get("primary_metric", "eer"),
             metric_mode=specification.get("metric_mode", "min"), target=specification.get("target"),
-            confirmation=specification.get("confirmation", {"seeds": [41, 43]}), resource_limits=specification["limits"])
+            confirmation=confirmation_settings, resource_limits=specification["limits"])
         write_json_atomic(root / "comparison_protocol.json", asdict(protocol), allow_nan=False)
+        search_seeds = {specification["training"].get("parameters", {}).get("seed"),
+                        (specification.get("decision_settings") or {}).get("replication_seed")}
+        if search_seeds.intersection(protocol.confirmation["seeds"]):
+            raise ValueError("confirmation seeds must be independent of search/replication seeds")
         plans, rejected = generate_plans(prepared, protocol, root / "plans", training=specification["training"],
             initialization=specification.get("initialization"), modes=specification.get("modes"),
             policies=specification.get("data_policies", ["full", "random_half", "coverage_half"]),
@@ -112,12 +131,20 @@ def run_automl(coordinator, specification, *, resume=False, executor_factory=Non
             diagnostics=specification.get("diagnostics", True), settings=specification.get("decision_settings"), resume=resume)
         with coordinator._account_advisor_calls(root / "advisor_costs.json"):
             state = workflow.run()
+        from agent.agents.automl_confirmation import (
+            confirm_and_deliver,
+            evaluate_locked_test,
+        )
+        confirmation = confirm_and_deliver(workflow)
+        final_test = evaluate_locked_test(workflow, confirmation)
         result = {"schema_version": 1, "manage_experiment_id": coordinator._manage_experiment_id,
-                  "status": state["status"], "stop_reason": state["stop_reason"], "records": state["records"],
+                  "status": "success" if confirmation["status"] == "complete" else "incomplete",
+                  "stop_reason": state["stop_reason"], "records": state["records"],
+                  "confirmation": confirmation, "final_test": final_test,
                   "protocol": asdict(protocol), "resources": budget.snapshot(), "rejected_plans": rejected}
         write_json_atomic(root / "result.json", result, allow_nan=False)
         coordinator.manage_tracker.update_orchestration_experiment(coordinator._manage_experiment_id,
-            status="completed", duration=budget.snapshot()["wall_seconds"],
+            status=result["status"], duration=budget.snapshot()["wall_seconds"],
             extensions={"automl": {"result_path": str(root / "result.json"), "status": result["status"]}})
         return result
     except Exception as exc:

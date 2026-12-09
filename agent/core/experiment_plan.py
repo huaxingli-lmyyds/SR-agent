@@ -55,6 +55,12 @@ class ComparisonProtocol:
             raise ValueError("metric units must be eer fraction / min_dcf x100")
         if self.target is not None and (isinstance(self.target, bool) or not math.isfinite(self.target)):
             raise ValueError("target must be finite")
+        seeds = self.confirmation.get("seeds", [])
+        if (not isinstance(seeds, list) or not seeds or any(type(s) is not int or s < 0 for s in seeds)
+                or len(set(seeds)) != len(seeds)):
+            raise ValueError("confirmation requires distinct nonnegative integer seeds")
+        if type(self.confirmation.get("top_k", 1)) is not int or self.confirmation.get("top_k", 1) < 1:
+            raise ValueError("confirmation top_k must be positive")
         fingerprint(asdict(self))
 
     @property

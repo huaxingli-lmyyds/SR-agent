@@ -83,6 +83,8 @@ class ExperimentWorkflow:
             if self.state["binding"] != fingerprint(binding):
                 raise ValueError("AutoML resume configuration/plan/protocol changed")
             for record in self.state["records"]:
+                if record["status"] == "planned" and record["action"]["action_id"] in budget.data["actions"]:
+                    record["status"] = "running"
                 if record["status"] == "running":
                     folder = self.root / "actions" / record["action"]["action_id"]
                     saved = folder / "result.json"
@@ -197,7 +199,7 @@ class ExperimentWorkflow:
         action = record["action"]
         aid = action["action_id"]
         try:
-            grant = self.budget.reserve(aid, action["budget"])
+            grant = self.budget.reserve(aid, action["budget"], confirmation=action.get("phase") in {"confirmation", "test"})
         except ResourceBudgetExhausted as exc:
             record.update(status="budget_exhausted", result={"status": "failed", "error": str(exc)})
             self.state.update(status="search_complete", stop_reason="search_budget_exhausted")
