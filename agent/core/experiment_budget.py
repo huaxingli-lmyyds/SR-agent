@@ -51,6 +51,9 @@ class ExperimentBudget(CampaignResourceBudget):
                     raise ValueError("cannot change AutoML budgets or confirmation reserve on resume")
                 for event_id, event in list(self.data["actions"].items()):
                     if event["status"] == "running":
+                        if event.get("worker"):
+                            from agent.runners.stage_pool import terminate_owned
+                            terminate_owned(event["worker"])
                         self.settle(event_id, event["grant"], status="interrupted", estimated=True)
             else:
                 self.data.update(action_limits=caps, confirmation_reserve=reserve, actions={})
@@ -102,6 +105,10 @@ class ExperimentBudget(CampaignResourceBudget):
         self.data["gpu_seconds"] += actual["gpu_seconds"]
         self._save()
         return dict(event)
+
+    def attach_action_worker(self, event_id, owner):
+        self.data["actions"][event_id]["worker"] = owner
+        self._save()
 
     def snapshot(self):
         result = super().snapshot()

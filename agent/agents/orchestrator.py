@@ -111,6 +111,12 @@ class CoordinatorAgent(AdvisoryAgentBase):
         self._linked_experiments: Dict[str, List[str]] = {}
         self._run_started_at: Optional[datetime] = None
 
+    @exclusive_run
+    def run_automl(self, specification: Dict[str, Any], *, resume: bool = False, executor_factory=None) -> Dict[str, Any]:
+        """Run repeated experiment decisions under one frozen system allowance."""
+        from agent.agents.automl import run_automl
+        return run_automl(self, specification, resume=resume, executor_factory=executor_factory)
+
     def _build_default_registry(self) -> AgentRegistry:
         from agent.agents.data_processing_agent import create_data_processing_agent
         from agent.agents.hpo_agent import create_hpo_agent

@@ -37,7 +37,7 @@ class ComparisonProtocol:
     evaluation_config_sha256: str
     primary_metric: str = "eer"
     metric_mode: str = "min"
-    metric_units: dict = field(default_factory=lambda: {"eer": "fraction", "min_dcf": "x100"})
+    metric_units: dict = field(default_factory=lambda: {"eer": "ratio_0_1", "min_dcf": "x100"})
     scoring: dict = field(default_factory=dict)
     confirmation: dict = field(default_factory=lambda: {"seeds": [41, 43]})
     resource_limits: dict = field(default_factory=dict)
@@ -51,7 +51,7 @@ class ComparisonProtocol:
             raise ValueError("comparison requires frozen data, pairs and evaluation configuration")
         if self.primary_metric not in {"eer", "min_dcf"}:
             raise ValueError("ECAPA AutoML supports eer and min_dcf objectives")
-        if self.metric_units != {"eer": "fraction", "min_dcf": "x100"}:
+        if self.metric_units != {"eer": "ratio_0_1", "min_dcf": "x100"}:
             raise ValueError("metric units must be eer fraction / min_dcf x100")
         if self.target is not None and (isinstance(self.target, bool) or not math.isfinite(self.target)):
             raise ValueError("target must be finite")
