@@ -16,8 +16,9 @@ from tests.unit.test_training_control import specification
 
 @pytest.mark.parametrize("policy,updates", [("coverage_half", None), ("full", 2),
                                           ("random_half", 2), ("coverage_half", 2)])
+@pytest.mark.parametrize("adaptation", [False, True])
 def test_speechbrain_uses_prepared_splits_and_stops_before_budget(
-    tmp_path, minimal_config, monkeypatch, policy, updates
+    tmp_path, minimal_config, monkeypatch, policy, updates, adaptation
 ):
     torch = pytest.importorskip("torch")
     from agent.runners.speechbrain_dependency import require_speechbrain
@@ -98,17 +99,31 @@ def test_speechbrain_uses_prepared_splits_and_stops_before_budget(
         "_prepare_cached_data",
         lambda *args: pytest.fail("prepared data must never be split again"),
     )
+    adaptation_override = {}
+    if adaptation:
+        from agent.models.adaptation import inference_spec
+        from agent.core.experiment_plan import file_fingerprint
+        initial = tmp_path / "initial.ckpt"
+        torch.save(modules["embedding_model"].state_dict(), initial)
+        adaptation_override = {"_model_adaptation": {"mode": "full_finetune", "initialization": {
+            "model_family": "ecapa_tdnn", "source": "synthetic", "overlap_check": "disjoint",
+            "inference_spec": inference_spec(hparams),
+            "files": {"embedding_model": {"path": str(initial), "sha256": file_fingerprint(initial)}},
+        }}}
     result = backend.run_training(
         str(minimal_config),
         {
             "_prepared_data": prepared,
             "_training_data_policy": policy,
             "_run_opts": {"device": "cpu"},
+            **adaptation_override,
             **({"_required_optimizer_updates": updates} if updates else
                {"_hpo_training_control": specification(min_epochs=2, patience=1, min_delta=1000)}),
         },
     )
     assert result["status"] == "success", result.get("error")
+    if adaptation:
+        assert result["runtime"]["model_adaptation"]["mode"] == "full_finetune"
     if updates:
         assert result["runtime"]["training_recipe"]["optimizer_updates"] == updates
     else:

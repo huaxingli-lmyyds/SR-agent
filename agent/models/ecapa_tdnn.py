@@ -10,6 +10,11 @@ class SpeechBrainEcapaAdapter:
     implementation: str = "speechbrain"
     default_evaluation_config: str | None = "verification_ecapa.yaml"
 
+    def adaptation_capabilities(self) -> Dict[str, Any]:
+        from agent.models.adaptation import UNFREEZE_MODULES
+        from agent.core.experiment_plan import ADAPTATION_MODES
+        return {"modes": sorted(ADAPTATION_MODES), "unfreeze_modules": list(UNFREEZE_MODULES)}
+
     def validate_config(self, config: Dict[str, Any]) -> None:
         required = ("embedding_model", "classifier", "output_folder")
         missing = [key for key in required if key not in config]

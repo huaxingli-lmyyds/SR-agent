@@ -534,12 +534,13 @@ def run_evaluation(
                 "scores_path": None,
             }
 
-        cohort_exclusions = prepared = short_seconds = None
+        cohort_exclusions = prepared = short_seconds = initialization = None
         if isinstance(overrides, dict):
             overrides, override_run_opts = _runtime_options_from_overrides(overrides)
             cohort_exclusions = overrides.pop("_cohort_exclusions", None)
             short_seconds = overrides.pop("_validation_short_seconds", None)
             prepared = overrides.pop("_prepared_data", None)
+            initialization = overrides.pop("_model_initialization", None)
         else:
             overrides = list(overrides or [])
             override_run_opts = {}
@@ -617,12 +618,17 @@ def run_evaluation(
             verification_module.dataio_prep(params)
         )
 
-        if os.name == "nt":
+        if initialization:
+            from agent.models.adaptation import validate_adaptation, load_initialization
+            validate_adaptation({"mode": "pretrained_eval", "initialization": initialization})
+            load_initialization(params, initialization)
+        elif os.name == "nt":
             from speechbrain.utils.fetching import LocalStrategy
             params["pretrainer"].collect_files(local_strategy=LocalStrategy.COPY)
         else:
             params["pretrainer"].collect_files()
-        params["pretrainer"].load_collected()
+        if not initialization:
+            params["pretrainer"].load_collected()
         params["embedding_model"].eval()
         params["embedding_model"].to(run_opts["device"])
 
@@ -779,6 +785,7 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
         expected_loader = None
         expected_manifest = None
         optimizer_updates = None
+        adaptation = None
         if isinstance(overrides, dict):
             normalized_overrides, run_opts = _runtime_options_from_overrides(overrides)
             data_fraction = normalized_overrides.pop("_hpo_data_fraction", None)
@@ -792,6 +799,7 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
             expected_manifest = normalized_overrides.pop("_expected_train_manifest", None)
             optimizer_updates = normalized_overrides.pop("_required_optimizer_updates", None)
             training_control = normalized_overrides.pop("_hpo_training_control", None)
+            adaptation = normalized_overrides.pop("_model_adaptation", None)
             if prepared_data:
                 from agent.data_processing.preparation import prepared_training_overrides
                 normalized_overrides.update(prepared_training_overrides(prepared_data))
@@ -828,6 +836,10 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
             return {"status": "failed", "valid_error_rate": None, "error": err}
         hparams["hpo_checkpoint_selection"] = checkpoint_selection
         hparams["hpo_training_control"] = training_control
+        adaptation_evidence = None
+        if adaptation is not None:
+            from agent.models.adaptation import initialize_training
+            adaptation_evidence = initialize_training(hparams, adaptation)
         _apply_distributed_batch_size(hparams, distributed_runtime)
 
         data_folder = hparams.get("data_folder")
@@ -976,6 +988,8 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
                 signature["augmentation_policy"] = augmentation_policy
             if optimizer_updates is not None:
                 signature["optimizer_updates"] = optimizer_updates
+            if adaptation is not None:
+                signature["model_adaptation"] = adaptation
             bind_continuation(hparams, continuation, signature)
         speaker_brain = recipe.SpeakerBrain(
             modules=hparams["modules"],
@@ -1020,6 +1034,7 @@ def run_training(config_path: str, overrides: Union[List[str], Dict[str, Any]]) 
                 "global_batch_size": hparams.get("global_batch_size"),
                 "batch_size_per_device": hparams.get("batch_size_per_device"),
                 "training_speaker_count": actual_speaker_count,
+                **({"model_adaptation": adaptation_evidence} if adaptation_evidence else {}),
                 **({"training_selection": selection} if selection else {}),
                 **({"prepared_protocol_sha256": prepared_data["protocol_sha256"]} if prepared_data else {}),
                 "training_recipe": {"optimizer_updates": getattr(speaker_brain, "optimizer_step", None),

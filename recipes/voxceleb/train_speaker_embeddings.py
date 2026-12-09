@@ -105,6 +105,9 @@ class SpeakerBrain(sb.core.Brain):
 
     def on_stage_start(self, stage, epoch=None):
         """Gets called at the beginning of an epoch."""
+        if stage == sb.Stage.TRAIN and hasattr(self.hparams, "model_adaptation"):
+            from agent.models.adaptation import enforce_frozen_modules
+            enforce_frozen_modules(self.modules, self.hparams.model_adaptation)
         if stage != sb.Stage.TRAIN:
             self.error_metrics = self.hparams.error_stats()
 

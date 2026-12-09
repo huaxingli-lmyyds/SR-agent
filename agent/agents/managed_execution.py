@@ -57,6 +57,7 @@ class ManagedTrialExecutor(TrialExecutor):
                 "training_data_policy": options.get("training_data_policy"),
                 "data_selection_seed": options.get("data_selection_seed"),
                 "optimizer_updates": options.get("optimizer_updates"),
+                "model_adaptation_json": json.dumps(options["model_adaptation"]) if options.get("model_adaptation") else None,
                 "training_control_json": self._training_control(trial),
             }, trial, attempt)
             study = service.load_study(self.experiment_id)

@@ -64,7 +64,8 @@ def TrainModel(config_path: Optional[str] = None,
                training_control_json: Optional[str] = None,
                training_data_policy: Optional[str] = None,
                data_selection_seed: Optional[int] = None,
-               optimizer_updates: Optional[int] = None) -> str:
+               optimizer_updates: Optional[int] = None,
+               model_adaptation_json: Optional[str] = None) -> str:
     """
     通过注册的模型、任务和 Runner 适配器执行训练。
     训练完成后会自动保存实验记录，包括配置、指标和产物。
@@ -234,6 +235,11 @@ def TrainModel(config_path: Optional[str] = None,
         if checkpoint_selection not in {"legacy", "validation_topk"}:
             raise ValueError("unknown checkpoint selection protocol")
         overrides.update(trial_parameters)
+        if model_adaptation_json:
+            from agent.models.adaptation import validate_adaptation
+            if model_family != "ecapa_tdnn" or runner_name != "speechbrain":
+                raise ValueError("model adaptation requires the SpeechBrain ECAPA runner")
+            overrides["_model_adaptation"] = validate_adaptation(json.loads(model_adaptation_json))
         if optimizer_updates is not None:
             if type(optimizer_updates) is not int or optimizer_updates < 1 or runner_name != "speechbrain":
                 raise ValueError("optimizer_updates requires a positive integer and SpeechBrain")
