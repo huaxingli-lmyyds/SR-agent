@@ -1,6 +1,7 @@
 """One persistent allowance for all AutoML actions, including failed evaluations."""
 from __future__ import annotations
 
+import json
 import math
 
 from agent.core.deadlines import ResourceBudgetExhausted
@@ -54,7 +55,12 @@ class ExperimentBudget(CampaignResourceBudget):
                         if event.get("worker"):
                             from agent.runners.stage_pool import terminate_owned
                             terminate_owned(event["worker"])
-                        self.settle(event_id, event["grant"], status="interrupted", estimated=True)
+                        result_path = self.path.parent / "actions" / event_id / "result.json"
+                        if result_path.is_file():
+                            result = json.loads(result_path.read_text(encoding="utf-8"))
+                            self.settle(event_id, result["cost"], status=result["status"], estimated=result.get("cost_estimated", False))
+                        else:
+                            self.settle(event_id, event["grant"], status="interrupted", estimated=True)
             else:
                 self.data.update(action_limits=caps, confirmation_reserve=reserve, actions={})
                 self._save()

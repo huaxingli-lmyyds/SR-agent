@@ -1,3 +1,4 @@
+import csv
 from pathlib import Path
 
 import pytest
@@ -7,7 +8,7 @@ from agent.data_processing.experiment_plans import (
     generate_plans,
     publish_selection,
 )
-from agent.data_processing.preparation import prepare_audio
+from agent.data_processing.preparation import PreparationOptions, prepare_audio
 from tests.unit.test_audio_preparation import raw_audio
 
 
@@ -32,11 +33,18 @@ def test_plans_publish_before_training_and_are_immutable(tmp_path):
 
 
 def test_infeasible_coverage_is_explicit(tmp_path):
-    prepared = prepare_audio(raw_audio(tmp_path / "raw"), tmp_path / "prepared")
-    # This corpus has very few training clips; a half cannot retain every session.
+    raw = raw_audio(tmp_path / "raw")
+    with (raw / "labels.csv").open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["path", "speaker_id", "session_id"])
+        for wav in sorted(raw.rglob("0.wav")):
+            writer.writerow([wav.relative_to(raw).as_posix(), wav.parent.parent.name, wav.parent.name])
+    prepared = prepare_audio(raw, tmp_path / "prepared", PreparationOptions(labels_csv="labels.csv"))
+    # One remaining training clip per speaker: half cannot cover every identity.
     data = publish_selection(prepared, tmp_path / "selection", "coverage_half", 11,
                              coverage={"speaker_fraction": 1, "session_fraction": 1})
     selection = data["selection"]
-    assert selection["feasible"] == (not selection["infeasible_reasons"])
+    assert not selection["feasible"]
+    assert any(reason.startswith("speaker_fraction:") for reason in selection["infeasible_reasons"])
     assert selection["target_audio_seconds"] == selection["eligible_audio_seconds"] / 2
     assert selection["audio_seconds"] < selection["eligible_audio_seconds"]

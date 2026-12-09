@@ -108,6 +108,14 @@ def _worker(request, result_path, gate, parent, token, devices):
 
 def validate_options(options):
     result = dict(options)
+    if "stage_max_seconds" in result:
+        from agent.core.deadlines import positive_limit
+        ceilings = result["stage_max_seconds"]
+        if not isinstance(ceilings, dict) or set(ceilings) - {"training", "evaluation"}:
+            raise ValueError("stage_max_seconds must map training/evaluation to positive limits")
+        for stage, value in ceilings.items():
+            if positive_limit(value, stage) is None:
+                raise ValueError("stage_max_seconds limits must be positive")
     for key in ("max_concurrent_trials", "gpus_per_trial", "confirmation_top_k", "confirmation_seeds"):
         value = result.get(key, 2 if key == "confirmation_top_k" else 3 if key == "confirmation_seeds" else 1)
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -198,7 +206,9 @@ class StagePool:
                         deadline = self.resources.start_stage(experiment_id=executor.experiment_id,
                             trial_id=trial_id, attempt=attempt, stage=request.stage, gpu_count=gpu_count,
                             stage_id=stage_id, available_slots=max(1, min(self.limit-len(active), len(pending))),
-                            max_seconds=overrides.get("_hpo_max_duration_seconds"))
+                            max_seconds=min((value for value in (
+                                overrides.get("_hpo_max_duration_seconds"),
+                                self.options.get("stage_max_seconds", {}).get(request.stage)) if value is not None), default=None))
                     if deadline:
                         remaining = deadline - time.time()
                         if remaining <= 0:

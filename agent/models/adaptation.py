@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from agent.core.experiment_plan import (
     ADAPTATION_MODES,
@@ -10,6 +11,17 @@ from agent.core.experiment_plan import (
 )
 
 UNFREEZE_MODULES = ("fc", "asp", "asp_bn", "mfa", "blocks.3")
+
+
+def checkpoint_artifact(checkpoint, inference, *, source, overlap_check="unknown"):
+    checkpoint = Path(checkpoint)
+    artifact = {"path": str(checkpoint), "model_family": "ecapa_tdnn", "inference_spec": inference,
+                "source": source, "overlap_check": overlap_check,
+                "files": {name: {"path": str(path), "sha256": file_fingerprint(path)}
+                          for name, path in (("embedding_model", checkpoint / "embedding_model.ckpt"),
+                                             ("normalizer", checkpoint / "normalizer.ckpt")) if path.is_file()}}
+    validate_adaptation({"mode": "pretrained_eval", "initialization": artifact})
+    return artifact
 
 
 def inference_spec(hparams):

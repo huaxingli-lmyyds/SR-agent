@@ -293,7 +293,8 @@ class HPOAgent(LangGraphAgent):
         if runtime_options.get("model_adaptation"):
             from agent.models.adaptation import validate_adaptation
             validate_adaptation(runtime_options["model_adaptation"])
-            if self.model_family != "ecapa_tdnn" or self.runner != "speechbrain":
+            from agent.runners import get_runner_adapter
+            if self.model_family != "ecapa_tdnn" or not getattr(get_runner_adapter(self.runner), "supports_model_adaptation", False):
                 raise ValueError("model adaptation requires SpeechBrain ECAPA")
             if runtime_options["model_adaptation"].get("mode") == "pretrained_eval":
                 raise ValueError("pretrained_eval is an evaluation action, not an HPO Campaign")
@@ -2019,7 +2020,7 @@ class HPOAgent(LangGraphAgent):
                 "prepared_data",
                 "training_control",
                 "training_seed",
-                "training_data_policy", "validation_short_seconds", "optimizer_updates", "data_selection_seed", "model_adaptation",
+                "training_data_policy", "validation_short_seconds", "optimizer_updates", "data_selection_seed", "model_adaptation", "training_selection_contract", "stage_max_seconds",
                 "managed_execution", "max_concurrent_trials", "gpu_pool", "gpus_per_trial",
                 "promotion_training", "confirmation_enabled", "confirmation_top_k", "confirmation_seeds",
             )

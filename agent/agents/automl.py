@@ -27,13 +27,33 @@ from agent.utils.atomic_json import write_json_atomic
 
 
 def run_automl(coordinator, specification, *, resume=False, executor_factory=None):
+    from filelock import FileLock
+    if coordinator.output_dir is None:
+        raise ValueError("AutoML requires an explicit output_dir")
+    root = coordinator.output_dir / "automl"
+    root.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(root / ".run.lock"), timeout=0):
+        return _run_locked(coordinator, specification, resume=resume, executor_factory=executor_factory)
+
+
+def _run_locked(coordinator, specification, *, resume=False, executor_factory=None):
     if coordinator.output_dir is None:
         raise ValueError("AutoML requires an explicit output_dir")
     root = coordinator.output_dir / "automl"
     root.mkdir(parents=True, exist_ok=True)
     specification = json.loads(json.dumps(specification, allow_nan=False))
+    if coordinator.runner == "speechbrain" and (specification.get("runtime_options") or {}).get("ddp_devices"):
+        from agent.runners.speechbrain_distributed import (
+            freeze_ddp_runtime_options,
+        )
+        specification["runtime_options"] = freeze_ddp_runtime_options(specification["runtime_options"])
     if specification.get("controller_mode", "rule") not in {"fixed", "rule", "llm"}:
         raise ValueError("unknown AutoML controller mode")
+    if specification.get("initialization"):
+        from agent.models.adaptation import validate_adaptation
+        validate_adaptation({"mode": "pretrained_eval", "initialization": specification["initialization"]})
+        if specification["initialization"]["overlap_check"] == "overlap":
+            raise ValueError("known pretrained/held-out data overlap prevents an independent AutoML comparison")
     verify_config = str(Path(specification["verification_config"]).resolve())
     binding = {"specification": specification, "train_config_sha256": file_fingerprint(coordinator.config_path),
                "verification_config_sha256": file_fingerprint(verify_config), "runner": coordinator.runner}
@@ -45,6 +65,19 @@ def run_automl(coordinator, specification, *, resume=False, executor_factory=Non
         if run["binding"] != fingerprint(binding):
             raise ValueError("cannot change frozen AutoML inputs on resume")
         coordinator._manage_experiment_id = run["manage_experiment_id"]
+        result_path = root / "result.json"
+        if result_path.exists():
+            saved_result = json.loads(result_path.read_text(encoding="utf-8"))
+            if saved_result.get("status") == "success":
+                delivery = saved_result["confirmation"]["delivery"]
+                if fingerprint(json.loads((root / "delivery.json").read_text(encoding="utf-8"))) != fingerprint(delivery):
+                    raise ValueError("delivery lock changed")
+                for item in delivery["artifact"].get("files", {}).values():
+                    if file_fingerprint(item["path"]) != item["sha256"]:
+                        raise ValueError("locked model artifact changed")
+                prepared = json.loads((root / "data_result.json").read_text(encoding="utf-8"))["prepared_data"]
+                validate_prepared_data(prepared)
+                return saved_result  # Read-only recovery must not extend a completed run's wall cost.
     else:
         coordinator._manage_experiment_id = coordinator.manage_tracker.create_orchestration_experiment(
             config_path=coordinator.config_path, data_folder=specification["data_folder"],
@@ -78,6 +111,12 @@ def run_automl(coordinator, specification, *, resume=False, executor_factory=Non
             data_result = json.loads(data_path.read_text(encoding="utf-8"))
             prepared = data_result["prepared_data"]
             validate_prepared_data(prepared, verify_audio=True)
+            if data_result.get("augmentation_overrides"):
+                from scripts.experiments.run_hpo_benchmark import prepare_assets
+                current_assets = prepare_assets({"frozen_inputs": {"train_config": coordinator.config_path},
+                    "data_folder": specification.get("augmentation_folder", specification["data_folder"])}, root / "shared_assets")
+                if current_assets != data_result["augmentation_overrides"]:
+                    raise ValueError("frozen augmentation assets changed")
         else:
             aid = "prepare_data_" + str(budget.snapshot()["actions"])
             free = budget.available()
@@ -101,6 +140,15 @@ def run_automl(coordinator, specification, *, resume=False, executor_factory=Non
                         raise ValueError(result.error or "dataset preparation failed")
                     prepared = result.summary["data_handoff"]["prepared_data"]
                     data_result = {"prepared_data": prepared, "agent_result": result.to_dict()}
+                if coordinator.runner == "speechbrain":
+                    from scripts.experiments.run_hpo_benchmark import (
+                        prepare_assets,
+                    )
+                    assets_root = root / "shared_assets"
+                    assets_root.mkdir(exist_ok=True)
+                    data_result["augmentation_overrides"] = prepare_assets(
+                        {"frozen_inputs": {"train_config": coordinator.config_path},
+                         "data_folder": specification.get("augmentation_folder", specification["data_folder"])}, assets_root)
                 write_json_atomic(data_path, data_result, allow_nan=False)
             except Exception:
                 budget.settle(aid, {"actions": 1, "wall_seconds": time.time() - start}, status="failed")
@@ -119,7 +167,9 @@ def run_automl(coordinator, specification, *, resume=False, executor_factory=Non
                         (specification.get("decision_settings") or {}).get("replication_seed")}
         if search_seeds.intersection(protocol.confirmation["seeds"]):
             raise ValueError("confirmation seeds must be independent of search/replication seeds")
-        plans, rejected = generate_plans(prepared, protocol, root / "plans", training=specification["training"],
+        training = {**specification["training"], "parameters": {
+            **specification["training"].get("parameters", {}), **data_result.get("augmentation_overrides", {})}}
+        plans, rejected = generate_plans(prepared, protocol, root / "plans", training=training,
             initialization=specification.get("initialization"), modes=specification.get("modes"),
             policies=specification.get("data_policies", ["full", "random_half", "coverage_half"]),
             selection_seed=specification.get("selection_seed", 2025), unfreeze_modules=specification.get("unfreeze_modules", ["fc"]),
@@ -138,10 +188,12 @@ def run_automl(coordinator, specification, *, resume=False, executor_factory=Non
         confirmation = confirm_and_deliver(workflow)
         final_test = evaluate_locked_test(workflow, confirmation)
         result = {"schema_version": 1, "manage_experiment_id": coordinator._manage_experiment_id,
-                  "status": "success" if confirmation["status"] == "complete" else "incomplete",
+                  "status": "success" if confirmation["status"] == "complete" and final_test["status"] in {"success", "not_run"} else "incomplete",
                   "stop_reason": state["stop_reason"], "records": state["records"],
                   "confirmation": confirmation, "final_test": final_test,
                   "protocol": asdict(protocol), "resources": budget.snapshot(), "rejected_plans": rejected}
+        from agent.agents.automl_reporting import summarize_run
+        result["summary"] = summarize_run(result)
         write_json_atomic(root / "result.json", result, allow_nan=False)
         coordinator.manage_tracker.update_orchestration_experiment(coordinator._manage_experiment_id,
             status=result["status"], duration=budget.snapshot()["wall_seconds"],

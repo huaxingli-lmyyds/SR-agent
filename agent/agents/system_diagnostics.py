@@ -4,6 +4,26 @@ import json
 from agent.hpo.diagnostics import diagnose_trials
 
 
+def diagnose_actions(records):
+    """Inspect AutoML actions even when a predecessor failed to publish success."""
+    from agent.hpo.policies import FailurePolicy
+    failures = [r for r in records if r.get("result", {}).get("status") == "failed"]
+    findings = []
+    for record in failures:
+        result = record["result"]
+        aid = record["action"]["action_id"]
+        if result.get("artifact") and result.get("stage") == "evaluation":
+            findings.append({"action_id": aid, "issue": "checkpoint_evaluation_failure",
+                             "next_check": "replay_evaluation", "training_required": False})
+        if any(text in str(result.get("error")) for text in (
+            "loader/manifest mismatch", "actual model/data/update execution differs", "published training selection changed")):
+            findings.append({"action_id": aid, "issue": "execution_contract_mismatch", "next_check": "inspect_data"})
+    roots = [FailurePolicy.root_error(r["result"].get("error")) for r in failures]
+    if len(roots) >= 2 and roots[-1] == roots[-2]:
+        findings.append({"issue": "repeated_failure", "error": roots[-1], "next_check": "stop"})
+    return findings
+
+
 def explain_findings(findings, request_advice):
     """Only interpretations of recorded findings can enter the coordinator context."""
     prompt = json.dumps({"role": "system_diagnostics_agent", "findings": findings,
@@ -33,6 +53,10 @@ class SystemDiagnosticsAgent:
         try:
             if request.action != "diagnose_system":
                 raise ValueError(f"unsupported diagnosis action: {request.action}")
+            if "action_records" in request.context:
+                findings = diagnose_actions(request.context["action_records"])
+                return AgentTaskResult(status="success", request_id=request.request_id,
+                                       summary={"findings": findings}, recommendations=findings)
             service = HPOService(ExperimentTracker(self.experiments_dir))
             previous = request.context.get("previous_results", {}).get("hpo_agent", {})
             linked = previous.get("experiment_ids") or {}

@@ -75,6 +75,9 @@ class AutoMLExecutor:
         self.stage_runner = stage_runner or bounded_stage
 
     def estimate(self, action, plan):
+        if action["kind"] == "inspect_data":
+            return {"actions": 1, "training_runs": 0, "evaluations": 0, "gpu_seconds": 0,
+                    "wall_seconds": self.stage_limits["evaluation_seconds"]}
         training = action["kind"] in {"train_adapt", "replicate", "confirm_train", "hpo"}
         runs = int(plan.training.get("hpo_trials", 2)) if action["kind"] == "hpo" else int(training)
         evaluations = max(1, runs)
@@ -94,28 +97,50 @@ class AutoMLExecutor:
         payload["overrides"]["_hpo_max_duration_seconds"] = max(0.001, deadline - time.time())
         request = StageExecution.prepare_execution(phase, self.runner, config, **payload)
         cost["training_runs" if phase == "training" else "evaluations"] += 1
-        outcome = self.stage_runner(request, folder / f"{phase}_raw.json", deadline,
-                                    lambda owner: budget.attach_action_worker(action["action_id"], owner))
+        start = time.time()
+        try:
+            outcome = self.stage_runner(request, folder / f"{phase}_raw.json", deadline,
+                                        lambda owner: budget.attach_action_worker(action["action_id"], owner))
+        except Exception:
+            cost["gpu_seconds"] += (time.time() - start) * gpu_count
+            raise
         cost["gpu_seconds"] += outcome["seconds"] * gpu_count
         return outcome["raw"]
+
+    def recover_training(self, plan, folder):
+        """Materialize a durable worker result after a crash before controller commit."""
+        source = folder / "training_raw.json"
+        if not source.is_file():
+            return
+        raw = json.loads(source.read_text(encoding="utf-8"))["raw"]
+        if raw.get("status") != "success":
+            return
+        collected = collect_training_result(get_runner_adapter(self.runner), raw, folder / "training", folder)
+        artifact = self._artifact(collected, folder, plan.initialization)
+        write_json_atomic(folder / "training.json", {"artifact": artifact, "effective": collected.get("runtime", {})}, allow_nan=False)
 
     def _artifact(self, raw, folder, initialization=None):
         paths = raw.get("model_paths") or []
         if not paths:
             raise ValueError("missing checkpoint artifact from current training attempt")
         checkpoint = Path(paths[0])
-        files = {name: {"path": str(path), "sha256": file_fingerprint(path)}
-                 for name, path in (("embedding_model", checkpoint / "embedding_model.ckpt"),
-                                    ("normalizer", checkpoint / "normalizer.ckpt")) if path.is_file()}
-        if "embedding_model" not in files:
-            raise ValueError("missing embedding_model.ckpt in selected checkpoint")
         inference = raw.get("runtime", {}).get("model_adaptation", {}).get("inference_spec")
         if not inference:
             raise ValueError("training did not publish actual inference feature/normalization evidence")
-        return {"path": str(checkpoint), "model_family": "ecapa_tdnn", "inference_spec": inference,
-                "files": files, "source": str(folder), "overlap_check": (initialization or {}).get("overlap_check", "disjoint")}
+        from agent.models.adaptation import checkpoint_artifact
+        return checkpoint_artifact(checkpoint, inference, source=str(folder),
+                                   overlap_check=(initialization or {}).get("overlap_check", "disjoint"))
 
     def execute(self, action, plan, folder, grant, *, parent=None, budget):
+        if action["kind"] == "inspect_data":
+            started = time.time()
+            try:
+                validate_prepared_data(self.prepared, verify_audio=True)
+                result = {"status": "success", "finding": "frozen data and splits remain intact"}
+            except Exception as exc:
+                result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+            return {**result, "stage": "data_inspection", "cost": {"actions": 1, "training_runs": 0,
+                "evaluations": 0, "gpu_seconds": 0, "wall_seconds": time.time() - started}}
         if action["kind"] == "hpo":
             return self._hpo(action, plan, folder, grant, budget)
         started = time.time()
@@ -149,6 +174,12 @@ class AutoMLExecutor:
                 effective = raw.get("runtime") or {}
                 if raw["status"] != "success":
                     raise RuntimeError(raw.get("error") or "training failed")
+                actual_adaptation = effective.get("model_adaptation") or {}
+                if (actual_adaptation.get("mode") != plan.adaptation_mode
+                        or actual_adaptation.get("plan_fingerprint") != plan.execution_fingerprint
+                        or (effective.get("training_selection") or {}).get("loader_sha256") != plan.data["selection"]["loader_sha256"]
+                        or (effective.get("training_recipe") or {}).get("optimizer_updates") != settings["optimizer_updates"]):
+                    raise ValueError("actual model/data/update execution differs from the frozen AutoML plan")
                 artifact = self._artifact(raw, folder, plan.initialization)
                 write_json_atomic(folder / "training.json", {"artifact": artifact, "effective": effective,
                                                             "cost": cost}, allow_nan=False)
@@ -187,28 +218,34 @@ class AutoMLExecutor:
         from agent.agents.communication import AgentTaskRequest
         from agent.agents.hpo_agent import HPOAgent
         from agent.hpo.service import HPOService
+        from agent.memory import MemoryService
         from agent.utils import ExperimentTracker
 
         settings = plan.training
         search = settings["search_space"]
         entries = list(search["parameters"])
         names = {p["name"] for p in entries}
+        if names - {"lr", "margin", "weight_decay", "batch_size"}:
+            raise ValueError("local HPO may only tune lr, margin, weight_decay and batch_size inside the frozen plan")
         for name, value in settings["parameters"].items():
             if name not in names and name != "seed":
                 entries.append({"name": name, "parameter_type": "categorical", "choices": [value]})
-        runtime = {**self.runtime, "prepared_data": self.prepared, "frozen_data": plan.data["frozen_data"],
+        runtime = {**self.runtime, "prepared_data": self.prepared, "training_selection_contract": plan.data["frozen_data"],
             "training_data_policy": plan.data["policy"], "data_selection_seed": plan.data["selection_seed"],
             "optimizer_updates": settings["optimizer_updates"], "training_seed": settings["parameters"]["seed"],
             "model_adaptation": {"mode": plan.adaptation_mode, "initialization": plan.initialization,
                 "unfreeze_modules": settings.get("unfreeze_modules", []), "plan_fingerprint": plan.execution_fingerprint},
             "verification_config": self.verification_config, "managed_execution": True,
+            "stage_max_seconds": {"training": self.stage_limits["training_seconds"], "evaluation": self.stage_limits["evaluation_seconds"]},
             "confirmation_enabled": False, "checkpoint_selection": "legacy"}
         hpo = HPOAgent(config_path=self.train_config, experiments_dir=str(folder / "hpo"),
-                       runner=self.runner, enable_llm_advisor=False, verbose=False)
+                       runner=self.runner, enable_llm_advisor=False, verbose=False,
+                       memory_service=MemoryService(folder / "memory"))
         request = AgentTaskRequest("optimize_hyperparameters", "Tune numeric parameters within one frozen AutoML plan",
             context={"data_folder": self.prepared["root"], "controller_mode": "fixed", "runtime_options": runtime,
                      "search_space": {**search, "parameters": entries}, "strategy": settings.get("sampler", "tpe"),
-                     "budgets": [{"stage": "full", "epochs": settings["epochs"], "data_fraction": 1.0}],
+                     "budgets": [{"stage": "full", "epochs": settings["epochs"], "data_fraction": 1.0,
+                                  "max_duration_seconds": self.stage_limits["training_seconds"]}],
                      "primary_metric": self.protocol.primary_metric, "metric_mode": self.protocol.metric_mode},
             budget={"max_training_runs": grant["grant"]["training_runs"], "max_total_training_runs": grant["grant"]["training_runs"],
                     "max_studies": 1, "max_retries": 0, "max_wall_seconds": max(.001, grant["deadline_epoch"] - time.time()),
@@ -218,6 +255,12 @@ class AutoMLExecutor:
         campaign = result.summary.get("campaign") or {}
         resource = campaign.get("resource_budget") or {}
         ledger_path = resource.get("ledger_path")
+        if not ledger_path:
+            ledgers = list((folder / "hpo/campaign_resources").glob("*.json"))
+            if len(ledgers) == 1:
+                ledger_path = str(ledgers[0])
+                saved = json.loads(ledgers[0].read_text(encoding="utf-8"))
+                resource = {"gpu_seconds": saved["gpu_seconds"], "wall_seconds": time.time() - saved["started_at"]}
         stages = json.loads(Path(ledger_path).read_text(encoding="utf-8"))["stages"] if ledger_path else []
         cost = {"actions": 1, "training_runs": sum(s["stage"] == "training" for s in stages),
                 "evaluations": sum(s["stage"] == "evaluation" for s in stages),
@@ -233,6 +276,6 @@ class AutoMLExecutor:
             raw = trial.cost.get("managed_training_result") or {}
             observation = (raw.get("extensions") or {}).get("speechbrain") or {}
             paths = [a["path"] for a in trial.artifacts if a["type"] == "checkpoint"]
-            outcome.update(artifact=self._artifact({"model_paths": paths, "runtime": observation.get("runtime", {})}, folder),
+            outcome.update(artifact=self._artifact({"model_paths": paths, "runtime": observation.get("runtime", {})}, folder, plan.initialization),
                            metrics=trial.metrics, effective=observation.get("runtime", {}), best_parameters=trial.parameters)
         return outcome

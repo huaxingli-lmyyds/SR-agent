@@ -19,6 +19,7 @@
 !/docs/SYSTEM_ARCHITECTURE.md
 !/docs/NEW_SPEAKER_DATASET.md
 !/docs/AUTOML_UPDATE_PLAN.md
+!/docs/AUTOML_RUN.md
 # Keep the version_plan1.1 delivery instructions and implementation notes.
 !/version_plan1.1/AGENTS.md
 !/version_plan1.1/ARCHITECTURE.md
@@ -40,6 +41,7 @@ docs/API/*.rst
 # Local datasets, downloaded assets, and large archives
 # -----------------------------------------------------------------------------
 /datasets/
+/local_models/
 datasets.zip
 *.zip
 !scripts/*.zip

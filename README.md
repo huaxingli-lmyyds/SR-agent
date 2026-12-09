@@ -599,3 +599,19 @@ bounded by the quality policy; a passing sampled audit is not a full-corpus scan
 4. Run the same `demo/run_ecapa_hpo.py` entry.
 
 The orchestration, data-processing, HPO, trial state machine, metrics recording, and artifact recording remain unchanged when models or runners are added.
+
+## Budget-constrained AutoML
+
+`CoordinatorAgent.run_automl` adds pretrained evaluation, partial/full fine-tuning,
+scratch training, data/recipe alternatives and optional local HPO under one
+persistent budget. Confirmation precedes the locked final test. Existing HPO and
+expert-baseline entry points remain available.
+
+Run the complete synthetic CPU smoke test (no GPU or external LLM):
+
+```bash
+python scripts/experiments/run_automl_benchmark.py --simulate --seeds 11 --output-dir experiment_results/automl_smoke
+```
+
+Synthetic scores only validate execution. See [AutoML setup, recovery and GPU acceptance](docs/AUTOML_RUN.md)
+and the [six-stage implementation record](docs/AUTOML_UPDATE_PLAN.md).

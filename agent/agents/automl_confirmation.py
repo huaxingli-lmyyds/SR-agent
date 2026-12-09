@@ -66,6 +66,13 @@ def confirm_and_deliver(workflow):
     if confirmation["protocol_signature"] != protocol.signature:
         raise ValueError("confirmation protocol changed")
     if confirmation["status"] in {"complete", "incomplete", "no_candidate"}:
+        if confirmation["status"] == "complete":
+            delivery_path = workflow.root / "delivery.json"
+            if not delivery_path.exists() or fingerprint(json.loads(delivery_path.read_text(encoding="utf-8"))) != fingerprint(confirmation["delivery"]):
+                raise ValueError("delivery lock changed or disappeared")
+            for file in confirmation["delivery"]["artifact"].get("files", {}).values():
+                if file_fingerprint(file["path"]) != file["sha256"]:
+                    raise ValueError("locked model artifact changed")
         return confirmation
     summaries = []
     for index, source_id in enumerate(confirmation["candidate_actions"]):

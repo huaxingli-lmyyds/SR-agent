@@ -257,6 +257,17 @@ def RunEvaluation(
             device=device, precision=precision, eval_precision=eval_precision,
         )
         overrides = {"output_folder": str(output_folder)}
+        if (execution.get("training_runtime_options") or {}).get("model_adaptation"):
+            from agent.models.adaptation import checkpoint_artifact
+            if trial_id:
+                current_trial = HPOService(tracker).load_trial(experiment_id, trial_id)
+                training_runtime = (current_trial.cost.get("training") or {}).get("runtime") or {}
+            else:
+                training_runtime = ((record.get("extensions") or {}).get("speechbrain") or {}).get("runtime") or {}
+            inference = (training_runtime.get("model_adaptation") or {}).get("inference_spec")
+            initialization = execution["training_runtime_options"]["model_adaptation"].get("initialization") or {}
+            overrides["_model_initialization"] = checkpoint_artifact(model_path, inference,
+                source=f"experiment:{experiment_id}:{trial_id}", overlap_check=initialization.get("overlap_check", "disjoint"))
         duration_cut = (execution.get("training_runtime_options") or {}).get("validation_short_seconds")
         if split == "validation" and runner_name == "speechbrain" and duration_cut is not None:
             overrides["_validation_short_seconds"] = duration_cut

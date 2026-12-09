@@ -1,0 +1,33 @@
+{
+  "train_config": "configs/train_ecapa_tdnn_vox1_3gpu.yaml",
+  "initialization_manifest": "local_models/ecapa/model_artifact.json",
+  "model_name": "GLM-4.7",
+  "seeds": [11, 17, 23],
+  "automl": {
+    "data_folder": "datasets/new_speakers",
+    "verification_config": "configs/verification_ecapa_vox1.yaml",
+    "modes": ["pretrained_eval", "partial_finetune", "full_finetune", "scratch"],
+    "data_policies": ["full", "random_half", "coverage_half"],
+    "unfreeze_modules": ["fc"],
+    "selection_seed": 2025,
+    "primary_metric": "eer",
+    "metric_mode": "min",
+    "target": 0.05,
+    "preparation_seconds": 7200,
+    "preparation": {"seed": 2025, "dev_split_unit": "session"},
+    "recipe_variants": [{"sentence_len": 2.0}, {"augmentation_policy": "noise"}],
+    "runtime_options": {"device": "cuda:0", "ddp_devices": [0, 1, 2], "distributed_backend": "nccl", "batch_size_semantics": "global", "precision": "fp32", "eval_precision": "fp32"},
+    "stage_limits": {"training_seconds": 7200, "evaluation_seconds": 1800},
+    "limits": {"max_actions": 32, "max_training_runs": 14, "max_evaluations": 20, "max_wall_seconds": 144000, "max_gpu_hours": 100},
+    "confirmation": {"top_k": 1, "seeds": [10011, 20011], "evaluate_test": true},
+    "decision_settings": {"enable_hpo": true, "max_consecutive_failures": 2, "allow_early_stop": true},
+    "training": {
+      "epochs": 100,
+      "optimizer_updates": 4000,
+      "hpo_trials": 3,
+      "sampler": "tpe",
+      "parameters": {"seed": 11, "batch_size": 72, "lr": 0.001, "margin": 0.2, "weight_decay": 0.000002, "step_size": 2000, "sentence_len": 3.0, "augmentation_policy": "recipe"},
+      "search_space": {"parameters": [{"name": "lr", "parameter_type": "float", "low": 0.0001, "high": 0.003, "scale": "log"}, {"name": "margin", "parameter_type": "float", "low": 0.1, "high": 0.3}], "constraints": []}
+    }
+  }
+}

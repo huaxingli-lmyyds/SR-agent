@@ -7,25 +7,11 @@ from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
 
+from agent.agents.system_diagnostics import diagnose_actions
 from agent.core.deadlines import ResourceBudgetExhausted, wall_deadline
 from agent.core.experiment_plan import fingerprint
 from agent.hpo.policies import FailurePolicy
 from agent.utils.atomic_json import write_json_atomic
-
-
-def diagnose_actions(records):
-    """Failures remain evidence even when the preceding agent did not succeed."""
-    failures = [r for r in records if r.get("result", {}).get("status") == "failed"]
-    findings = []
-    for record in failures:
-        result = record["result"]
-        if result.get("artifact") and result.get("stage") == "evaluation":
-            findings.append({"action_id": record["action"]["action_id"], "issue": "checkpoint_evaluation_failure",
-                             "next_check": "replay_evaluation", "training_required": False})
-    roots = [FailurePolicy.root_error(r["result"].get("error")) for r in failures]
-    if len(roots) >= 2 and roots[-1] == roots[-2]:
-        findings.append({"issue": "repeated_failure", "error": roots[-1], "next_check": "stop"})
-    return findings
 
 
 def choose_action(menu, evidence, mode, advisor=None):
@@ -89,6 +75,8 @@ class ExperimentWorkflow:
                     folder = self.root / "actions" / record["action"]["action_id"]
                     saved = folder / "result.json"
                     training = folder / "training.json"
+                    if not training.exists() and hasattr(executor, "recover_training"):
+                        executor.recover_training(self.plans[record["action"]["plan_id"]], folder)
                     result = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {
                         "status": "failed", "stage": "evaluation" if training.exists() else "execution",
                         "error": "InterruptedError: controller stopped before committing the action"}
@@ -121,6 +109,7 @@ class ExperimentWorkflow:
                 break
             consecutive += 1
         fatal = unresolved and FailurePolicy().classify(unresolved[-1]["result"].get("error")).scope == "study"
+        fatal = fatal or any(f["issue"] == "execution_contract_mismatch" for f in diagnose_actions(unresolved))
         if repeated or consecutive >= self.settings.get("max_consecutive_failures", 2):
             self.state["stop_reason"] = "repeated_failure_guard"
             return []
@@ -131,6 +120,10 @@ class ExperimentWorkflow:
                         and record["result"].get("artifact") and record["result"].get("stage") == "evaluation"):
                     menu.append({"action_id": aid, "kind": "replay_evaluation", "plan_id": record["action"]["plan_id"],
                                  "parent_action_id": record["action"]["action_id"]})
+            if unresolved and not menu and "inspect_data" not in used:
+                menu.append({"action_id": "inspect_data", "kind": "inspect_data",
+                             "plan_id": unresolved[-1]["action"]["plan_id"],
+                             "parent_action_id": unresolved[-1]["action"]["action_id"]})
         if fatal:
             self.state["stop_reason"] = "system_failure_guard"
             return menu
@@ -146,7 +139,7 @@ class ExperimentWorkflow:
             if plan.adaptation_mode == "pretrained_eval" or record["action"]["kind"] != "train_adapt":
                 continue
             if self.settings.get("enable_hpo") and plan.training.get("search_space") and "hpo_" + plan.plan_id not in used:
-                menu.append({"action_id": "hpo_" + plan.plan_id, "kind": "hpo", "plan_id": plan.plan_id,
+                menu.insert(0, {"action_id": "hpo_" + plan.plan_id, "kind": "hpo", "plan_id": plan.plan_id,
                              "parent_action_id": record["action"]["action_id"]})
             if "replication_seed" in self.settings and "replicate_" + plan.plan_id not in used:
                 seed = self.settings["replication_seed"]
@@ -170,7 +163,16 @@ class ExperimentWorkflow:
             estimate = self.executor.estimate(action, self.plans[action["plan_id"]])
             free = self.budget.available()
             if all(estimate.get(k, 0) <= free[k] for k in estimate):
-                menu.append({**action, "budget": estimate})
+                plan = self.plans[action["plan_id"]]
+                menu.append({**action, "budget": estimate, "plan_summary": {
+                    "adaptation_mode": plan.adaptation_mode, "data_policy": plan.data.get("policy"),
+                    "data_coverage": {key: plan.data.get("selection", {}).get(key) for key in
+                                      ("audio_seconds", "eligible_audio_seconds", "speakers", "sessions", "feasible")},
+                    "training": {key: plan.training.get(key) for key in ("epochs", "optimizer_updates", "unfreeze_modules")},
+                    "parameters": {key: value for key, value in plan.training.get("parameters", {}).items()
+                                   if key in {"lr", "margin", "weight_decay", "batch_size", "step_size", "seed", "sentence_len", "augmentation_policy"}},
+                    "initialization_source": plan.initialization.get("source"),
+                    "hypothesis": plan.decision.get("hypothesis"), "control_plan_id": plan.decision.get("control_plan_id")}})
         if not menu:
             self.state.update(status="search_complete", stop_reason=self.state["stop_reason"] or "search_budget_exhausted")
             self._save()
@@ -178,8 +180,19 @@ class ExperimentWorkflow:
         evidence = [{"action_id": r["action"]["action_id"], "plan_id": r["action"]["plan_id"],
                      "status": r["status"], "metrics": r.get("result", {}).get("metrics", {}),
                      "cost": r.get("result", {}).get("cost", {}),
+                     "failure": FailurePolicy.root_error(r.get("result", {}).get("error"))[:500],
                      "diagnosis": [f for f in self.state["findings"] if f.get("action_id") == r["action"]["action_id"]]}
                     for r in self.state["records"]]
+        successes = [r for r in self.state["records"] if r.get("result", {}).get("metrics") and r["status"] == "success"]
+        if self.mode == "rule" and self.protocol.target is not None and successes:
+            values = [r["result"]["metrics"][self.protocol.primary_metric] for r in successes]
+            reached = min(values) <= self.protocol.target if self.protocol.metric_mode == "min" else max(values) >= self.protocol.target
+            if reached:
+                self.state.update(status="search_complete", stop_reason="validation_target_reached")
+                self._save()
+                return {"route": "stop"}
+        if self.mode == "llm" and successes and self.settings.get("allow_early_stop", True):
+            menu.append({"action_id": "stop", "kind": "stop", "reason": "reserve remaining budget for confirmation"})
         try:
             decision = choose_action(menu, evidence, self.mode, self.advisor)
         except ResourceBudgetExhausted:
@@ -187,6 +200,11 @@ class ExperimentWorkflow:
             self._save()
             return {"route": "stop"}
         action = next(a for a in menu if a["action_id"] == decision["action_id"])
+        if action["kind"] == "stop":
+            self.state["decisions"].append(decision)
+            self.state.update(status="search_complete", stop_reason="controller_stop")
+            self._save()
+            return {"route": "stop"}
         self.current = {"action": action, "status": "planned", "decision": decision,
                         "execution_fingerprint": self.plans[action["plan_id"]].execution_fingerprint}
         self.state["decisions"].append(decision)
@@ -215,7 +233,7 @@ class ExperimentWorkflow:
         try:
             result = self.executor.execute(action, self.plans[action["plan_id"]], folder, grant, parent=parent,
                                            budget=self.budget)
-            if result["status"] == "success":
+            if result["status"] == "success" and action["kind"] != "inspect_data":
                 from agent.tasks.speaker_verification import (
                     SpeakerVerificationTaskAdapter,
                 )

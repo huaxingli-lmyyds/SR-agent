@@ -65,6 +65,7 @@ def TrainModel(config_path: Optional[str] = None,
                training_data_policy: Optional[str] = None,
                data_selection_seed: Optional[int] = None,
                optimizer_updates: Optional[int] = None,
+               training_selection_contract_json: Optional[str] = None,
                model_adaptation_json: Optional[str] = None) -> str:
     """
     通过注册的模型、任务和 Runner 适配器执行训练。
@@ -237,11 +238,11 @@ def TrainModel(config_path: Optional[str] = None,
         overrides.update(trial_parameters)
         if model_adaptation_json:
             from agent.models.adaptation import validate_adaptation
-            if model_family != "ecapa_tdnn" or runner_name != "speechbrain":
+            if model_family != "ecapa_tdnn" or not getattr(runner_adapter, "supports_model_adaptation", False):
                 raise ValueError("model adaptation requires the SpeechBrain ECAPA runner")
             overrides["_model_adaptation"] = validate_adaptation(json.loads(model_adaptation_json))
         if optimizer_updates is not None:
-            if type(optimizer_updates) is not int or optimizer_updates < 1 or runner_name != "speechbrain":
+            if type(optimizer_updates) is not int or optimizer_updates < 1 or not getattr(runner_adapter, "supports_optimizer_updates", False):
                 raise ValueError("optimizer_updates requires a positive integer and SpeechBrain")
             overrides["_required_optimizer_updates"] = optimizer_updates
         selected_policy = overrides.pop("training_data_policy", training_data_policy)
@@ -250,11 +251,11 @@ def TrainModel(config_path: Optional[str] = None,
         training_data_policy = selected_policy
         if "augmentation_policy" in trial_parameters:
             policy = overrides.pop("augmentation_policy")
-            if runner_name != "speechbrain" or policy not in {"recipe", "noise", "reverb"}:
+            if not getattr(runner_adapter, "supports_augmentation_policy", False) or policy not in {"recipe", "noise", "reverb"}:
                 raise ValueError("unsupported augmentation policy or runner")
             overrides["_augmentation_policy"] = policy
         if training_data_policy is not None:
-            if runner_name != "speechbrain" or training_data_policy not in {"full", "random_half", "coverage_half"}:
+            if not getattr(runner_adapter, "supports_training_selection", False) or training_data_policy not in {"full", "random_half", "coverage_half"}:
                 raise ValueError("unsupported training data policy or runner")
             overrides["_training_data_policy"] = training_data_policy
             if data_selection_seed is not None:
@@ -295,6 +296,16 @@ def TrainModel(config_path: Optional[str] = None,
             specification = json.loads(training_control_json)
             EpochTrainingController(specification)
             overrides["_hpo_training_control"] = specification
+        if training_selection_contract_json:
+            from agent.core.experiment_plan import file_fingerprint
+            selection_contract = json.loads(training_selection_contract_json)
+            for key in ("train_annotation", "valid_annotation"):
+                expected = selection_contract[key]
+                if (Path(overrides[key]).resolve() != Path(expected["path"]).resolve()
+                        or file_fingerprint(overrides[key]) != expected["sha256"]):
+                    raise ValueError("AutoML training selection differs from frozen prepared data")
+            overrides["_expected_loader_sha256"] = selection_contract["loader_sha256"]
+            overrides["_expected_train_manifest"] = selection_contract["train_annotation"]
         if frozen_data_json:
             from agent.hpo.protocol import file_sha256
             frozen = json.loads(frozen_data_json)

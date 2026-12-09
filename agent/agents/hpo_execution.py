@@ -135,6 +135,7 @@ class TrialExecutor:
                     "data_selection_seed": runtime_options.get("data_selection_seed"),
                     "optimizer_updates": runtime_options.get("optimizer_updates"),
                     "model_adaptation_json": json.dumps(runtime_options["model_adaptation"]) if runtime_options.get("model_adaptation") else None,
+                    "training_selection_contract_json": json.dumps(runtime_options["training_selection_contract"]) if runtime_options.get("training_selection_contract") else None,
                     "training_control_json": self._training_control(trial),
                     "task_type": task_type,
                     "model_family": model_family,

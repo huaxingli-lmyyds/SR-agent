@@ -83,3 +83,24 @@ def test_initialization_strictness_and_fresh_classifier(tmp_path):
 
 def test_adaptation_changes_hpo_runtime_signature():
     assert training_runtime_signature({}) != training_runtime_signature({"model_adaptation": {"mode": "scratch"}})
+
+
+def test_global_normalizer_state_is_restored(tmp_path):
+    torch, params, artifact = setup_model(tmp_path)
+    from agent.runners.speechbrain_dependency import require_speechbrain
+    require_speechbrain()
+    from agent.models.adaptation import checkpoint_artifact, load_initialization
+    from speechbrain.processing.features import InputNormalization
+    norm = InputNormalization(norm_type="global")
+    params["modules"]["mean_var_norm"] = norm
+    norm(torch.randn(2, 6, 3), torch.ones(2))
+    expected = norm.glob_mean.clone()
+    path = tmp_path / "model"
+    path.mkdir()
+    torch.save(params["modules"]["embedding_model"].state_dict(), path / "embedding_model.ckpt")
+    norm._save(path / "normalizer.ckpt")
+    artifact = checkpoint_artifact(path, inference_spec(params), source="synthetic", overlap_check="disjoint")
+    replacement = InputNormalization(norm_type="global")
+    params["modules"]["mean_var_norm"] = replacement
+    load_initialization(params, artifact)
+    assert torch.equal(expected, replacement.glob_mean)

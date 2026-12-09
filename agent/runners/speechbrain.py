@@ -20,6 +20,10 @@ class SpeechBrainRunnerAdapter:
     supported_implementations = {"speechbrain"}
     supported_model_families = {"*"}
     supports_training_control = True
+    supports_model_adaptation = True
+    supports_optimizer_updates = True
+    supports_training_selection = True
+    supports_augmentation_policy = True
 
     def run_training(self, config_path: str, overrides: Dict[str, Any]) -> Dict[str, Any]:
         run_opts = dict(overrides.get("_run_opts") or {})

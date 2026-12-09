@@ -62,3 +62,19 @@ def test_zero_training_evaluation_still_has_limits(tmp_path):
             budget.reserve("eval2", grant)
     finally:
         budget.close()
+
+
+def test_recovery_uses_durable_actual_cost_before_ledger_commit(tmp_path):
+    from agent.utils.atomic_json import write_json_atomic
+    limits = dict(max_gpu_hours=1, max_wall_seconds=100, max_training_runs=1, max_evaluations=1, max_actions=2)
+    budget = ExperimentBudget(tmp_path / "budget.json", limits=limits)
+    budget.reserve("action", dict(actions=1, training_runs=1, evaluations=1, wall_seconds=50, gpu_seconds=50))
+    write_json_atomic(tmp_path / "actions/action/result.json", {"status": "success",
+        "cost": dict(actions=1, training_runs=1, evaluations=1, wall_seconds=5, gpu_seconds=3)})
+    budget.close()
+    resumed = ExperimentBudget(tmp_path / "budget.json", limits=limits, resume=True)
+    try:
+        assert resumed.snapshot()["gpu_seconds"] == 3
+        assert not resumed.snapshot()["cost_may_be_incomplete"]
+    finally:
+        resumed.close()
