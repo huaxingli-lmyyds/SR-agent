@@ -133,7 +133,7 @@ class TrialExecutor:
                     "prepared_data_json": json.dumps(runtime_options["prepared_data"]) if runtime_options.get("prepared_data") else None,
                     "training_data_policy": runtime_options.get("training_data_policy"),
                     "data_selection_seed": runtime_options.get("data_selection_seed"),
-                    "optimizer_updates": runtime_options.get("optimizer_updates"),
+                    "optimizer_updates": trial.budget.optimizer_updates or runtime_options.get("optimizer_updates"),
                     "model_adaptation_json": json.dumps(runtime_options["model_adaptation"]) if runtime_options.get("model_adaptation") else None,
                     "training_selection_contract_json": json.dumps(runtime_options["training_selection_contract"]) if runtime_options.get("training_selection_contract") else None,
                     "training_control_json": self._training_control(trial),

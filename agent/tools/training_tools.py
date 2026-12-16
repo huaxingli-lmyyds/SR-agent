@@ -255,7 +255,7 @@ def TrainModel(config_path: Optional[str] = None,
                 raise ValueError("unsupported augmentation policy or runner")
             overrides["_augmentation_policy"] = policy
         if training_data_policy is not None:
-            if not getattr(runner_adapter, "supports_training_selection", False) or training_data_policy not in {"full", "random_half", "coverage_half"}:
+            if not getattr(runner_adapter, "supports_training_selection", False) or training_data_policy not in {"full", "random_half", "coverage_half", "short_half"}:
                 raise ValueError("unsupported training data policy or runner")
             overrides["_training_data_policy"] = training_data_policy
             if data_selection_seed is not None:

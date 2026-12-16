@@ -73,19 +73,38 @@ class AutoMLExecutor:
             if positive_limit(self.stage_limits.get(key), key) is None:
                 raise ValueError(f"{key} is required")
         self.stage_runner = stage_runner or bounded_stage
+        self.hpo_policy = None
+
+    def configure_hpo(self, policy, run_campaign):
+        self.hpo_policy = policy
+        self.run_campaign = run_campaign
+        self.hpo_runtime = dict(self.runtime)
+        width = policy.get("gpus_per_trial")
+        if width:
+            pool = self.runtime.get("ddp_devices") or []
+            if not pool or width > len(pool) or self.runtime.get("batch_size_semantics", "global") != "global":
+                raise ValueError("concurrent AutoML HPO requires a sufficient global-batch DDP pool")
+            for key in ("ddp_devices", "ddp_plan", "distributed_world_size"):
+                self.hpo_runtime.pop(key, None)
+            self.hpo_runtime.update(gpu_pool=pool, gpus_per_trial=width, device="cuda:0",
+                                    max_concurrent_trials=min(len(pool) // width, policy["candidate_batch_size"]))
 
     def estimate(self, action, plan):
         if action["kind"] == "inspect_data":
             return {"actions": 1, "training_runs": 0, "evaluations": 0, "gpu_seconds": 0,
                     "wall_seconds": self.stage_limits["evaluation_seconds"]}
-        training = action["kind"] in {"train_adapt", "replicate", "confirm_train", "hpo"}
-        runs = int(plan.training.get("hpo_trials", 2)) if action["kind"] == "hpo" else int(training)
+        runs = int(action["kind"] in {"train_adapt", "replicate", "confirm_train"})
+        if action["kind"] == "hpo":
+            runs = self.hpo_policy["runs_per_study"] * action.get("studies", self.hpo_policy["max_studies"])
         evaluations = max(1, runs)
         train_time = runs * self.stage_limits["training_seconds"]
         eval_time = evaluations * self.stage_limits["evaluation_seconds"]
+        cards = stage_gpu_count(self.runtime, self.runner)
+        if action["kind"] == "hpo" and self.hpo_policy.get("gpus_per_trial"):
+            cards = self.hpo_policy["gpus_per_trial"]
         return {"actions": 1, "training_runs": runs, "evaluations": evaluations,
                 "wall_seconds": train_time + eval_time,
-                "gpu_seconds": train_time * stage_gpu_count(self.runtime, self.runner)
+                "gpu_seconds": train_time * cards
                                + eval_time * stage_gpu_count(self.runtime, self.runner, evaluation=True)}
 
     def _stage(self, action, phase, config, payload, folder, grant, budget, cost):
@@ -107,6 +126,15 @@ class AutoMLExecutor:
         cost["gpu_seconds"] += outcome["seconds"] * gpu_count
         return outcome["raw"]
 
+    @staticmethod
+    def _verify_training(plan, effective):
+        actual = effective.get("model_adaptation") or {}
+        if (actual.get("mode") != plan.adaptation_mode
+                or actual.get("plan_fingerprint") != plan.execution_fingerprint
+                or (effective.get("training_selection") or {}).get("loader_sha256") != plan.data["selection"]["loader_sha256"]
+                or (effective.get("training_recipe") or {}).get("optimizer_updates") != plan.training["optimizer_updates"]):
+            raise ValueError("actual model/data/update execution differs from the frozen AutoML plan")
+
     def recover_training(self, plan, folder):
         """Materialize a durable worker result after a crash before controller commit."""
         source = folder / "training_raw.json"
@@ -116,6 +144,7 @@ class AutoMLExecutor:
         if raw.get("status") != "success":
             return
         collected = collect_training_result(get_runner_adapter(self.runner), raw, folder / "training", folder)
+        self._verify_training(plan, collected.get("runtime") or {})
         artifact = self._artifact(collected, folder, plan.initialization)
         write_json_atomic(folder / "training.json", {"artifact": artifact, "effective": collected.get("runtime", {})}, allow_nan=False)
 
@@ -142,7 +171,7 @@ class AutoMLExecutor:
             return {**result, "stage": "data_inspection", "cost": {"actions": 1, "training_runs": 0,
                 "evaluations": 0, "gpu_seconds": 0, "wall_seconds": time.time() - started}}
         if action["kind"] == "hpo":
-            return self._hpo(action, plan, folder, grant, budget)
+            return self.run_campaign(self, action, plan, folder, grant)
         started = time.time()
         cost = dict(actions=1, training_runs=0, evaluations=0, gpu_seconds=0, wall_seconds=0)
         artifact = None
@@ -168,18 +197,14 @@ class AutoMLExecutor:
                     "_prepared_data": self.prepared, "_training_data_policy": plan.data["policy"],
                     "_data_selection_seed": plan.data["selection_seed"], "_model_adaptation": adaptation,
                     "_required_optimizer_updates": settings["optimizer_updates"], "_augmentation_policy": augmentation,
-                    "_expected_loader_sha256": plan.data["selection"]["loader_sha256"], "_run_opts": self.runtime}
+                    "_expected_loader_sha256": plan.data["selection"]["loader_sha256"],
+                    "_run_opts": {k: v for k, v in self.runtime.items() if k != "validation_short_seconds"}}
                 raw = self._stage(action, "training", self.train_config, {"overrides": overrides}, folder, grant, budget, cost)
                 raw = collect_training_result(get_runner_adapter(self.runner), raw, folder / "training", folder)
                 effective = raw.get("runtime") or {}
                 if raw["status"] != "success":
                     raise RuntimeError(raw.get("error") or "training failed")
-                actual_adaptation = effective.get("model_adaptation") or {}
-                if (actual_adaptation.get("mode") != plan.adaptation_mode
-                        or actual_adaptation.get("plan_fingerprint") != plan.execution_fingerprint
-                        or (effective.get("training_selection") or {}).get("loader_sha256") != plan.data["selection"]["loader_sha256"]
-                        or (effective.get("training_recipe") or {}).get("optimizer_updates") != settings["optimizer_updates"]):
-                    raise ValueError("actual model/data/update execution differs from the frozen AutoML plan")
+                self._verify_training(plan, effective)
                 artifact = self._artifact(raw, folder, plan.initialization)
                 write_json_atomic(folder / "training.json", {"artifact": artifact, "effective": effective,
                                                             "cost": cost}, allow_nan=False)
@@ -198,6 +223,8 @@ class AutoMLExecutor:
                                          ("final_test_pairs.txt" if action["kind"] == "final_test" else "validation_pairs.txt")),
                 "_cohort_exclusions": str(Path(self.prepared["root"]) / "training_exclusion_pairs.txt"),
                 "_prepared_data": self.prepared, "_model_initialization": artifact}
+            if action["kind"] != "final_test" and self.runtime.get("validation_short_seconds"):
+                overrides["_validation_short_seconds"] = self.runtime["validation_short_seconds"]
             raw = self._stage(action, stage, self.verification_config,
                               {"model_path": None, "data_path": self.prepared["root"], "overrides": overrides},
                               folder, grant, budget, cost)
@@ -213,69 +240,3 @@ class AutoMLExecutor:
         cost["wall_seconds"] = time.time() - started
         return {**result, "stage": stage, "artifact": artifact, "effective": effective,
                 "requested": plan.to_dict(), "cost": cost}
-
-    def _hpo(self, action, plan, folder, grant, budget):
-        from agent.agents.communication import AgentTaskRequest
-        from agent.agents.hpo_agent import HPOAgent
-        from agent.hpo.service import HPOService
-        from agent.memory import MemoryService
-        from agent.utils import ExperimentTracker
-
-        settings = plan.training
-        search = settings["search_space"]
-        entries = list(search["parameters"])
-        names = {p["name"] for p in entries}
-        if names - {"lr", "margin", "weight_decay", "batch_size"}:
-            raise ValueError("local HPO may only tune lr, margin, weight_decay and batch_size inside the frozen plan")
-        for name, value in settings["parameters"].items():
-            if name not in names and name != "seed":
-                entries.append({"name": name, "parameter_type": "categorical", "choices": [value]})
-        runtime = {**self.runtime, "prepared_data": self.prepared, "training_selection_contract": plan.data["frozen_data"],
-            "training_data_policy": plan.data["policy"], "data_selection_seed": plan.data["selection_seed"],
-            "optimizer_updates": settings["optimizer_updates"], "training_seed": settings["parameters"]["seed"],
-            "model_adaptation": {"mode": plan.adaptation_mode, "initialization": plan.initialization,
-                "unfreeze_modules": settings.get("unfreeze_modules", []), "plan_fingerprint": plan.execution_fingerprint},
-            "verification_config": self.verification_config, "managed_execution": True,
-            "stage_max_seconds": {"training": self.stage_limits["training_seconds"], "evaluation": self.stage_limits["evaluation_seconds"]},
-            "confirmation_enabled": False, "checkpoint_selection": "legacy"}
-        hpo = HPOAgent(config_path=self.train_config, experiments_dir=str(folder / "hpo"),
-                       runner=self.runner, enable_llm_advisor=False, verbose=False,
-                       memory_service=MemoryService(folder / "memory"))
-        request = AgentTaskRequest("optimize_hyperparameters", "Tune numeric parameters within one frozen AutoML plan",
-            context={"data_folder": self.prepared["root"], "controller_mode": "fixed", "runtime_options": runtime,
-                     "search_space": {**search, "parameters": entries}, "strategy": settings.get("sampler", "tpe"),
-                     "budgets": [{"stage": "full", "epochs": settings["epochs"], "data_fraction": 1.0,
-                                  "max_duration_seconds": self.stage_limits["training_seconds"]}],
-                     "primary_metric": self.protocol.primary_metric, "metric_mode": self.protocol.metric_mode},
-            budget={"max_training_runs": grant["grant"]["training_runs"], "max_total_training_runs": grant["grant"]["training_runs"],
-                    "max_studies": 1, "max_retries": 0, "max_wall_seconds": max(.001, grant["deadline_epoch"] - time.time()),
-                    "max_gpu_hours": max(grant["grant"]["gpu_seconds"] / 3600, 0.000001)})
-        result = hpo.execute_task(request)
-        write_json_atomic(folder / "hpo_result.json", result.to_dict(), allow_nan=False)
-        campaign = result.summary.get("campaign") or {}
-        resource = campaign.get("resource_budget") or {}
-        ledger_path = resource.get("ledger_path")
-        if not ledger_path:
-            ledgers = list((folder / "hpo/campaign_resources").glob("*.json"))
-            if len(ledgers) == 1:
-                ledger_path = str(ledgers[0])
-                saved = json.loads(ledgers[0].read_text(encoding="utf-8"))
-                resource = {"gpu_seconds": saved["gpu_seconds"], "wall_seconds": time.time() - saved["started_at"]}
-        stages = json.loads(Path(ledger_path).read_text(encoding="utf-8"))["stages"] if ledger_path else []
-        cost = {"actions": 1, "training_runs": sum(s["stage"] == "training" for s in stages),
-                "evaluations": sum(s["stage"] == "evaluation" for s in stages),
-                "gpu_seconds": resource.get("gpu_seconds", grant["grant"]["gpu_seconds"]),
-                "wall_seconds": resource.get("wall_seconds", grant["grant"]["wall_seconds"])}
-        if not ledger_path:
-            cost = grant["grant"]
-        outcome = {"status": result.status, "error": result.error, "cost": cost, "cost_estimated": not bool(ledger_path),
-                   "stage": "hpo", "protocol_signature": self.protocol.signature, "hpo_result": result.to_dict()}
-        if result.status == "success":
-            service = HPOService(ExperimentTracker(folder / "hpo"))
-            trial = service.load_trial(result.experiment_ids["hpo"], result.summary["best_trial_id"])
-            raw = trial.cost.get("managed_training_result") or {}
-            observation = (raw.get("extensions") or {}).get("speechbrain") or {}
-            paths = [a["path"] for a in trial.artifacts if a["type"] == "checkpoint"]
-            outcome.update(artifact=self._artifact({"model_paths": paths, "runtime": observation.get("runtime", {})}, folder, plan.initialization),
-                           metrics=trial.metrics, effective=observation.get("runtime", {}), best_parameters=trial.parameters)
-        return outcome

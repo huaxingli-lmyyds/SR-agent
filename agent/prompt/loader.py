@@ -55,6 +55,13 @@ def _specialize_hpo(payload: Dict[str, Any]) -> None:
     locked = set(profile["locked_fields"]) | set(
         constraints.get("locked_fields") or []
     )
+    if context.get("local_hpo_contract"):
+        locked.update({"budgets", "requested_pruner", "requested_strategy"})
+        payload["rules"].append(
+            "Local AutoML: use requested_sampler for sampler changes. Keep the frozen data, adaptation, "
+            "pruner and update ladder. Use only the declared tunable names and approved batch sizes. "
+            "The baseline is full-budget validation. Compare screening scores only at equal updates."
+        )
     allowed = list(context.get("available_samplers") or [])
     if "allowed_samplers" in constraints:
         allowed = [

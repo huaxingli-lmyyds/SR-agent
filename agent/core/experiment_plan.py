@@ -92,7 +92,7 @@ class ExperimentPlan:
             raise ValueError("adaptation requires an explicit initialization artifact")
         if self.adaptation_mode == "scratch" and self.initialization:
             raise ValueError("scratch must not silently load pretrained weights")
-        if self.data.get("policy", "full") not in {"full", "random_half", "coverage_half"}:
+        if self.data.get("policy", "full") not in {"full", "random_half", "coverage_half", "short_half"}:
             raise ValueError("unsupported training data policy")
         if self.data.get("policy", "full") != "full" and self.training.get("data_fraction", 1.0) != 1.0:
             raise ValueError("data selection cannot be combined with fractional rung data")

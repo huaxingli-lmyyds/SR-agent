@@ -63,6 +63,11 @@ def test_comparison_requires_same_protocol_and_honors_objective(tmp_path):
         a["result"]["metrics"] = {"eer": .01, "min_dcf": 20}
         b["result"]["metrics"] = {"eer": .1, "min_dcf": 10}
         assert comparable_candidates(workflow)[0] is b
+        workflow.state["records"].append({"action": {"action_id": "replica", "plan_id": "b",
+                                                      "kind": "replicate", "seed": 30011},
+            "result": {**b["result"], "metrics": {"eer": .1, "min_dcf": 40}}})
+        assert comparable_candidates(workflow)[0] is a  # b averages 25 across the two seeds
+        workflow.state["records"].pop()
         b["result"]["protocol_signature"] = "incompatible_units"
         assert comparable_candidates(workflow) == [a]
     finally:

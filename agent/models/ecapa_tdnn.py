@@ -33,7 +33,7 @@ class SpeechBrainEcapaAdapter:
         }
 
     def validate_parameters(self, parameters: Dict[str, Any]) -> None:
-        if parameters.get("training_data_policy", "full") not in {"full", "random_half", "coverage_half"}:
+        if parameters.get("training_data_policy", "full") not in {"full", "random_half", "coverage_half", "short_half"}:
             raise ValueError("unsupported ECAPA training_data_policy")
         if parameters.get("augmentation_policy", "recipe") not in {"recipe", "noise", "reverb"}:
             raise ValueError("unsupported ECAPA augmentation_policy")

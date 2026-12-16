@@ -40,7 +40,12 @@ class ManagedTrialExecutor(TrialExecutor):
         train = persisted.cost.get("managed_training_result")
         if not train or train.get("status") != "success":
             continuation = prepare_continuation(service, study, trial, options)
-            parameters = dict(trial.parameters)
+            fixed = options.get("automl_fixed_parameters", {})
+            if "automl_fixed_parameters" in options:
+                from agent.hpo.automl import TUNABLE
+                if set(trial.parameters) - TUNABLE or set(trial.parameters) & fixed.keys():
+                    raise ValueError("HPO cannot override the frozen AutoML recipe")
+            parameters = {**fixed, **trial.parameters}
             if options.get("training_seed") is not None:
                 parameters.setdefault("seed", options["training_seed"])
             train = yield from self._tool(TrainModel, {**common,
@@ -56,7 +61,7 @@ class ManagedTrialExecutor(TrialExecutor):
                 "prepared_data_json": json.dumps(options["prepared_data"]) if options.get("prepared_data") else None,
                 "training_data_policy": options.get("training_data_policy"),
                 "data_selection_seed": options.get("data_selection_seed"),
-                "optimizer_updates": options.get("optimizer_updates"),
+                "optimizer_updates": trial.budget.optimizer_updates or options.get("optimizer_updates"),
                 "model_adaptation_json": json.dumps(options["model_adaptation"]) if options.get("model_adaptation") else None,
                 "training_selection_contract_json": json.dumps(options["training_selection_contract"]) if options.get("training_selection_contract") else None,
                 "training_control_json": self._training_control(trial),

@@ -18,6 +18,8 @@ from agent.core.experiment_plan import fingerprint  # noqa: E402
 from agent.utils.atomic_json import write_json_atomic  # noqa: E402
 
 GROUPS = ("pretrained", "expert_fixed", "expanded_fixed", "expanded_agent", "expanded_agent_no_diagnosis")
+ABLATIONS = {"agent_coordinator": [], "agent_data": ["data"], "agent_training": ["training"]}
+ALL_GROUPS = (*GROUPS, "balanced_rule", "uniform_random", *ABLATIONS)
 
 
 def synthetic_inputs(output):
@@ -55,10 +57,22 @@ def group_specification(base, group, seed):
     spec = deepcopy(base)
     spec["training"]["parameters"]["seed"] = seed
     spec["confirmation"] = {**spec.get("confirmation", {}), "seeds": [seed + 10000, seed + 20000]}
-    spec["controller_mode"] = "llm" if group in {"expanded_agent", "expanded_agent_no_diagnosis"} else "fixed"
+    spec["controller_mode"] = "llm" if "agent" in group else "fixed"
+    settings = spec.setdefault("decision_settings", {})
+    if group in ABLATIONS:
+        settings["specialists"] = list(ABLATIONS[group])
+        if "training" not in ABLATIONS[group]:
+            training = spec["training"]
+            if "hpo_trials" in training:
+                training["hpo"] = {"max_studies": 1, "initial_trial_count": training.pop("hpo_trials"),
+                                   "rung_updates": [training["optimizer_updates"]]}
+            training.setdefault("hpo", {})["controller_mode"] = "fixed"
+    if group in {"balanced_rule", "uniform_random"}:
+        settings.update(selection_policy="balanced" if group == "balanced_rule" else "uniform_random",
+                        selection_seed=seed, allow_early_stop=False)
     spec["diagnostics"] = group != "expanded_agent_no_diagnosis"
     if group == "pretrained":
-        spec.update(modes=["pretrained_eval"], data_policies=["full"], recipe_variants=[])
+        spec.update(modes=["pretrained_eval"], data_policies=["full"], recipe_variants=[], decision_settings={})
     elif group == "expert_fixed":
         spec.update(modes=["full_finetune"], data_policies=["full"], recipe_variants=[])
         spec["decision_settings"] = {"enable_hpo": False}
@@ -69,6 +83,8 @@ def write_results(output, rows):
     write_json_atomic(output / "results.json", rows, allow_nan=False)
     fields = ["run_id", "group", "seed", "status", "synthetic", "delivered", "confirmed_eer", "confirmed_min_dcf",
               "gpu_hours", "wall_seconds", "training_runs", "evaluations", "llm_decisions", "llm_fallbacks",
+              "final_test_status", "test_eer", "test_min_dcf", "hpo_studies", "data_proposals", "training_proposals",
+              "hpo_failures", "hpo_llm_boundary_decisions", "data_selected", "training_selected", "specialist_failures",
               "successful_evaluation_replays", "cost_may_be_incomplete", "result_path", "error"]
     temporary = output / "results.csv.tmp"
     with temporary.open("w", encoding="utf-8", newline="") as handle:
@@ -83,7 +99,7 @@ def run_benchmark(config, output, *, simulate=False, resume=False, groups=GROUPS
     output.mkdir(parents=True, exist_ok=True)
     groups = list(groups)
     seeds = list(seeds or config.get("seeds", [11, 17, 23]))
-    if not groups or set(groups) - set(GROUPS) or len(set(groups)) != len(groups):
+    if not groups or set(groups) - set(ALL_GROUPS) or len(set(groups)) != len(groups):
         raise ValueError("invalid or duplicate benchmark groups")
     if not seeds or any(type(s) is not int or s < 0 for s in seeds) or len(set(seeds)) != len(seeds):
         raise ValueError("seeds must be distinct nonnegative integers")
@@ -97,13 +113,17 @@ def run_benchmark(config, output, *, simulate=False, resume=False, groups=GROUPS
         raw, yaml, initialization = synthetic_inputs(output)
         base.update(data_folder=str(raw), verification_config=str(yaml), initialization=initialization,
                     stage_limits={"training_seconds": 60, "evaluation_seconds": 60}, runtime_options={"device": "cpu"},
-                    limits={"max_actions": 20, "max_training_runs": 5, "max_evaluations": 12,
-                            "max_wall_seconds": 1800, "max_gpu_hours": 1}, preparation_seconds=120)
+                    limits={"max_actions": 20, "max_training_runs": 13, "max_evaluations": 16,
+                            "max_wall_seconds": 2400, "max_gpu_hours": 1}, preparation_seconds=120)
+        base.pop("prepared_data", None)
         base["training"].update(epochs=5, optimizer_updates=2)
         base["training"]["parameters"].update(step_size=1)
-        base["data_policies"] = ["full", "random_half"]
-        base["recipe_variants"] = []
-        base["decision_settings"] = {"enable_hpo": False}
+        if base.get("decision_settings", {}).get("enable_hpo") and "hpo" in base["training"]:
+            policy = base["training"]["hpo"]
+            policy.pop("gpus_per_trial", None)
+            rungs = policy.get("rung_updates", [1, 2])
+            policy["rung_updates"] = list(range(1, len(rungs) + 1))
+            base["training"]["optimizer_updates"] = len(rungs)
         train_config, runner = str(yaml), "automl_simulation"
     else:
         base["data_folder"] = str((ROOT / base["data_folder"]).resolve())
@@ -158,7 +178,14 @@ def main(argv=None):
     parser.add_argument("--config", default=str(ROOT / "configs/experiments/automl_ecapa.json"))
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--data-folder")
-    parser.add_argument("--groups", nargs="+", choices=GROUPS, default=list(GROUPS))
+    parser.add_argument("--prepared-data", help="Reuse a published speaker dataset")
+    parser.add_argument("--gpus", help="Training GPU count, visible, rule or agent")
+    parser.add_argument("--gpu-goal", choices=("gpu_hours", "seconds"), default="gpu_hours")
+    parser.add_argument("--gpu-profiles", nargs="+", type=Path, default=[], help="Comparable expert run automl/ folders")
+    parser.add_argument("--hpo-gpus-per-trial", type=int, help="Partition the DDP pool for concurrent HPO Trials")
+    parser.add_argument("--groups", nargs="+", choices=ALL_GROUPS, default=list(GROUPS))
+    parser.add_argument("--matched", action="store_true", help="Use the same initial observations and disable optional stopping")
+    parser.add_argument("--no-local-hpo", action="store_true", help="Compare outer decisions without numeric HPO")
     parser.add_argument("--seeds", nargs="+", type=int)
     parser.add_argument("--simulate", action="store_true", help="CPU synthetic data/models/advisor; scores do not measure performance")
     parser.add_argument("--resume", action="store_true")
@@ -166,7 +193,25 @@ def main(argv=None):
     config = json.loads(Path(args.config).read_text(encoding="utf-8"))
     if args.data_folder:
         config["automl"]["data_folder"] = args.data_folder
+    if args.prepared_data:
+        config["automl"]["prepared_data"] = str(Path(args.prepared_data).resolve())
+    if args.hpo_gpus_per_trial is not None:
+        config["automl"]["training"].setdefault("hpo", {})["gpus_per_trial"] = args.hpo_gpus_per_trial
+    if args.simulate and (args.gpus or args.hpo_gpus_per_trial is not None):
+        parser.error("--simulate runs offline on CPU, omit GPU flags")
+    if args.gpu_profiles and not args.gpus:
+        parser.error("--gpu-profiles requires --gpus rule or agent")
+    if args.no_local_hpo:
+        config["automl"].setdefault("decision_settings", {})["enable_hpo"] = False
+    if args.matched:
+        config["automl"].setdefault("decision_settings", {}).update(
+            common_start=["pretrained_eval_full", "partial_finetune_full"], allow_early_stop=False)
+        config["automl"]["target"] = None
     try:
+        if args.gpus:
+            from agent.runners.automl_resources import select_resources
+            config = select_resources(config, args.output_dir, selector=args.gpus, goal=args.gpu_goal,
+                                      roots=args.gpu_profiles, resume=args.resume, controller_factory=CoordinatorAgent)
         rows = run_benchmark(config, args.output_dir, simulate=args.simulate, resume=args.resume,
                              groups=args.groups, seeds=args.seeds)
     except (ValueError, OSError, KeyError) as exc:

@@ -59,6 +59,10 @@ class ExperimentBudget(CampaignResourceBudget):
                         if result_path.is_file():
                             result = json.loads(result_path.read_text(encoding="utf-8"))
                             self.settle(event_id, result["cost"], status=result["status"], estimated=result.get("cost_estimated", False))
+                        elif event.get("nested_campaign") and any((result_path.parent / "hpo" / "campaign_resources").glob("*.json")):
+                            # The child has its own durable stage ledger. Retain the original
+                            # grant and deadline until recovery settles this same action.
+                            continue
                         else:
                             self.settle(event_id, event["grant"], status="interrupted", estimated=True)
             else:
@@ -82,7 +86,7 @@ class ExperimentBudget(CampaignResourceBudget):
             values[key] = max(0, values[key])
         return values
 
-    def reserve(self, event_id: str, requested: dict, *, confirmation=False) -> dict:
+    def reserve(self, event_id: str, requested: dict, *, confirmation=False, nested_campaign=False) -> dict:
         safe_id(event_id)
         if event_id in self.data["actions"]:
             raise ValueError("action already journaled; reuse its result or create a distinct retry")
@@ -96,6 +100,8 @@ class ExperimentBudget(CampaignResourceBudget):
             raise ResourceBudgetExhausted(f"action exceeds remaining budget: {', '.join(exceeded)}")
         event = {"status": "running", "grant": grant, "started_at": self.clock(),
                  "confirmation": confirmation, "deadline_epoch": self.clock() + grant["wall_seconds"]}
+        if nested_campaign:
+            event["nested_campaign"] = True
         self.data["actions"][event_id] = event
         self._save()
         return dict(event)

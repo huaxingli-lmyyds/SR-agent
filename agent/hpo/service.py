@@ -423,6 +423,11 @@ class HPOService:
         for objective in objectives:
             if objective.mode not in {"min", "max"}:
                 raise ValueError(f"unsupported objective mode: {objective.mode}")
+        updates = [budget.optimizer_updates for budget in budgets]
+        if any(x is not None for x in updates) and (
+            None in updates or any(a >= b for a, b in zip(updates, updates[1:]))
+        ):
+            raise ValueError("optimizer_updates must increase strictly across all rungs")
         for budget in budgets:
             if budget.epochs is not None and budget.epochs <= 0:
                 raise ValueError("budget epochs must be positive")

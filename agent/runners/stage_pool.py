@@ -67,7 +67,8 @@ def _worker(request, result_path, gate, parent, token, devices):
     import psutil
     os.environ["SR_AGENT_STAGE_TOKEN"] = token
     if devices:
-        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, devices))
+        from agent.runners.speechbrain_distributed import _selected_visible_devices
+        os.environ["CUDA_VISIBLE_DEVICES"] = _selected_visible_devices(devices)
     if os.name != "nt":
         os.setsid()
     def watch_parent():

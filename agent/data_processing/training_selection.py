@@ -14,11 +14,16 @@ def _half_recordings(recordings, policy, seed):
     rng = random.Random(seed)
     paths = sorted(recordings)
     rng.shuffle(paths)
-    if policy == "coverage_half":
+    if policy in {"coverage_half", "short_half"}:
         sessions = defaultdict(lambda: defaultdict(list))
         for path in paths:
             speaker, session, _ = recordings[path]
             sessions[speaker][session].append(path)
+        # Equal turns per speaker and session, but choose shorter recordings first.
+        if policy == "short_half":
+            for groups in sessions.values():
+                for group in groups.values():
+                    group.sort(key=lambda path: recordings[path][2], reverse=True)
         speakers = list(sessions)
         rng.shuffle(speakers)
         active = deque(deque(sessions[speaker].values()) for speaker in speakers)
@@ -48,7 +53,7 @@ def _half_recordings(recordings, policy, seed):
 
 def training_selection(dataset, annotation, root, policy, seed, fraction, output):
     """Return loader indices in original order. Only the main rank publishes the CSV."""
-    if policy not in {"full", "random_half", "coverage_half"}:
+    if policy not in {"full", "random_half", "coverage_half", "short_half"}:
         raise ValueError(f"unknown training data policy: {policy}")
     if policy != "full" and fraction != 1:
         raise ValueError("recording selection requires a full rung data_fraction")
@@ -121,5 +126,6 @@ def training_selection(dataset, annotation, root, policy, seed, fraction, output
                      "eligible_speakers": len({value[0] for value in recordings.values()}),
                      "eligible_sessions": len({value[:2] for value in recordings.values()}),
                      "recordings": len(used), "speakers": len(speakers), "sessions": len(sessions),
+                     "mean_recording_seconds": math.fsum(recordings[p][2] for p in used) / len(used),
                      "audio_seconds": math.fsum(recordings[p][2] for p in used),
                      "loader_sha256": digest.hexdigest(), "manifest": str(manifest) if manifest else None}

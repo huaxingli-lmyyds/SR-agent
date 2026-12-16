@@ -59,9 +59,19 @@ class TrialBudget:
     epochs: Optional[int] = None
     data_fraction: Optional[float] = None
     max_duration_seconds: Optional[float] = None
+    optimizer_updates: Optional[int] = None
+
+    def __post_init__(self):
+        if self.optimizer_updates is not None and (
+            type(self.optimizer_updates) is not int or self.optimizer_updates < 1
+        ):
+            raise ValueError("budget optimizer_updates must be a positive integer")
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        fields = asdict(self)
+        if self.optimizer_updates is None:
+            fields.pop("optimizer_updates")
+        return fields
 
 
 @dataclass

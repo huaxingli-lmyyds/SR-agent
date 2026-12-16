@@ -54,6 +54,24 @@ def _run_locked(coordinator, specification, *, resume=False, executor_factory=No
         validate_adaptation({"mode": "pretrained_eval", "initialization": specification["initialization"]})
         if specification["initialization"]["overlap_check"] == "overlap":
             raise ValueError("known pretrained/held-out data overlap prevents an independent AutoML comparison")
+    from agent.hpo.automl import local_policy, validate_batch_layout
+    mode = specification.get("controller_mode", "rule")
+    settings = specification.get("decision_settings") or {}
+    if settings.get("enable_replication"):
+        settings.setdefault("replication_seed", specification["training"]["parameters"]["seed"] + 30000)
+    if mode == "llm" and not coordinator.enable_llm_advisor:
+        raise ValueError("LLM AutoML requires enable_llm_advisor=True")
+    from agent.agents.automl_advice import specialists
+    advisors = specialists(coordinator, settings, mode)
+    training = specification["training"]
+    hpo_policy = None
+    if settings.get("enable_hpo") and training.get("search_space") and specification.get("modes") != ["pretrained_eval"]:
+        hpo_policy = local_policy(training, mode)
+    if specification.get("modes") != ["pretrained_eval"]:
+        validate_batch_layout(training, specification.get("runtime_options") or {}, hpo_policy)
+    short = (specification.get("runtime_options") or {}).get("validation_short_seconds")
+    if short is not None and (type(short) not in (int, float) or not 0 < short < float("inf")):
+        raise ValueError("validation_short_seconds must be finite and positive")
     verify_config = str(Path(specification["verification_config"]).resolve())
     binding = {"specification": specification, "train_config_sha256": file_fingerprint(coordinator.config_path),
                "verification_config_sha256": file_fingerprint(verify_config), "runner": coordinator.runner}
@@ -161,7 +179,8 @@ def _run_locked(coordinator, specification, *, resume=False, executor_factory=No
         protocol = ComparisonProtocol(prepared["protocol_sha256"], file_fingerprint(dataset_root / "validation_pairs.txt"),
             binding["verification_config_sha256"], primary_metric=specification.get("primary_metric", "eer"),
             metric_mode=specification.get("metric_mode", "min"), target=specification.get("target"),
-            confirmation=confirmation_settings, resource_limits=specification["limits"])
+            confirmation=confirmation_settings, resource_limits=specification["limits"],
+            scoring={"validation_short_seconds": short} if short else {})
         write_json_atomic(root / "comparison_protocol.json", asdict(protocol), allow_nan=False)
         search_seeds = {specification["training"].get("parameters", {}).get("seed"),
                         (specification.get("decision_settings") or {}).get("replication_seed")}
@@ -176,8 +195,12 @@ def _run_locked(coordinator, specification, *, resume=False, executor_factory=No
             recipe_variants=specification.get("recipe_variants"), coverage=specification.get("coverage"))
         executor = (executor_factory or AutoMLExecutor)(coordinator.config_path, verify_config, prepared, protocol,
             runner=coordinator.runner, runtime=specification.get("runtime_options"), stage_limits=specification.get("stage_limits"))
-        workflow = ExperimentWorkflow(root, plans, protocol, budget, executor, mode=specification.get("controller_mode", "rule"),
-            advisor=coordinator._request_json_advice if coordinator.enable_llm_advisor else None,
+        if hpo_policy and isinstance(executor, AutoMLExecutor):
+            from functools import partial
+            from agent.agents.automl_campaign import run_local_campaign
+            executor.configure_hpo(hpo_policy, partial(run_local_campaign, model_name=coordinator.model_name))
+        workflow = ExperimentWorkflow(root, plans, protocol, budget, executor, mode=mode,
+            advisor=coordinator._request_json_advice if coordinator.enable_llm_advisor else None, specialists=advisors,
             diagnostics=specification.get("diagnostics", True), settings=specification.get("decision_settings"), resume=resume)
         with coordinator._account_advisor_calls(root / "advisor_costs.json"):
             state = workflow.run()
@@ -189,7 +212,7 @@ def _run_locked(coordinator, specification, *, resume=False, executor_factory=No
         final_test = evaluate_locked_test(workflow, confirmation)
         result = {"schema_version": 1, "manage_experiment_id": coordinator._manage_experiment_id,
                   "status": "success" if confirmation["status"] == "complete" and final_test["status"] in {"success", "not_run"} else "incomplete",
-                  "stop_reason": state["stop_reason"], "records": state["records"],
+                  "stop_reason": state["stop_reason"], "records": state["records"], "decisions": state["decisions"],
                   "confirmation": confirmation, "final_test": final_test,
                   "protocol": asdict(protocol), "resources": budget.snapshot(), "rejected_plans": rejected}
         from agent.agents.automl_reporting import summarize_run

@@ -26,6 +26,31 @@ def simulation_artifact(folder):
             "files": {"embedding_model": {"path": str(path.resolve()), "sha256": file_fingerprint(path)}}}
 
 
+def simulated_specialist(prompt, validator=None):
+    context = json.loads(prompt)
+    response = {"action_id": context["actions"][0]["action_id"], "expected_metric": context["objective"]["primary_metric"],
+                "hypothesis": "synthetic controlled comparison", "stop_condition": "one simulated action"}
+    if validator:
+        validator(response)
+    return response
+
+
+def offline_hpo_advice(hpo):
+    from agent.hpo.contracts import StrategyProposal
+
+    def strategy(*args, **kwargs):
+        proposal = StrategyProposal(action="keep_strategy", confidence=.5).to_dict()
+        return SimpleNamespace(content=json.dumps({k: proposal[k] for k in StrategyProposal.LLM_FIELDS}))
+
+    def boundary(prompt):
+        context = json.loads(prompt)["context"]
+        return {"plan_id": next(iter(context["plans"])), "reason": "synthetic continuation",
+                "evidence_study_ids": [context["studies"][-1]["study_id"]]}
+
+    hpo._invoke_strategy_model = strategy
+    hpo._request_campaign_decision = boundary
+
+
 @dataclass
 class SimulatedAutoMLRunner(SpeechBrainRunnerAdapter):
     runner: str = "automl_simulation"

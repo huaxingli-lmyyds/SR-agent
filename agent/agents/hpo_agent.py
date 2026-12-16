@@ -1683,6 +1683,8 @@ class HPOAgent(LangGraphAgent):
         ))
         prompt = self._strategy_proposal_prompt({
             "phase": "study_planning",
+            "local_hpo_contract": request.context.get("local_hpo_contract"),
+            "target_value": request.context.get("target_value"),
             "objective": request.objective,
             "task_type": self.task_type,
             "model_family": self.model_family,
@@ -1766,6 +1768,8 @@ class HPOAgent(LangGraphAgent):
             ))
             prompt = self._strategy_proposal_prompt({
                 "phase": "runtime_review",
+                "local_hpo_contract": request.context.get("local_hpo_contract"),
+                "target_value": request.context.get("target_value"),
                 "objective": request.objective,
                 "task_type": self.task_type,
                 "model_family": self.model_family,
@@ -1861,6 +1865,9 @@ class HPOAgent(LangGraphAgent):
                     value = decode_json_response(response)
                     stage = "schema_validation"
                     proposal = StrategyProposal.from_dict(value, strict_llm=True)
+                    if context.get("local_hpo_contract"):
+                        from agent.hpo.automl import validate_local_proposal
+                        validate_local_proposal(proposal, context["local_hpo_contract"])
                     for hypothesis in proposal.hypotheses:
                         references = hypothesis.get("evidence_trial_ids", [])
                         if not isinstance(references, list) or any(
@@ -1978,6 +1985,7 @@ class HPOAgent(LangGraphAgent):
                 "epochs": normalized_budget[0],
                 "data_fraction": normalized_budget[1],
                 "max_duration_seconds": normalized_budget[2],
+                **({"optimizer_updates": normalized_budget[3]} if normalized_budget[3] is not None else {}),
             },
             "metric_protocol": METRIC_PROTOCOL_ID,
             "metric_units": dict(METRIC_UNITS),
@@ -2021,6 +2029,7 @@ class HPOAgent(LangGraphAgent):
                 "training_control",
                 "training_seed",
                 "training_data_policy", "validation_short_seconds", "optimizer_updates", "data_selection_seed", "model_adaptation", "training_selection_contract", "stage_max_seconds",
+                "automl_fixed_parameters",
                 "managed_execution", "max_concurrent_trials", "gpu_pool", "gpus_per_trial",
                 "promotion_training", "confirmation_enabled", "confirmation_top_k", "confirmation_seeds",
             )

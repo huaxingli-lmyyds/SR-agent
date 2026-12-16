@@ -39,6 +39,10 @@ test_dataloader_opts:
 
 compute_features: !new:speechbrain.lobes.features.Fbank
     n_mels: !ref <n_mels>
+    context: False
+    left_frames: 0
+    right_frames: 0
+    deltas: False
 
 mean_var_norm: !new:speechbrain.processing.features.InputNormalization
     norm_type: sentence

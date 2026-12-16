@@ -69,7 +69,7 @@ def generate_plans(prepared, protocol, output, *, training, initialization=None,
     output.mkdir(parents=True, exist_ok=True)
     selections = {policy: publish_selection(prepared, output / "manifests", policy, selection_seed,
                                            coverage=(coverage or {"speaker_fraction": 1, "session_fraction": 1})
-                                           if policy == "coverage_half" else None) for policy in policies}
+                                           if policy in {"coverage_half", "short_half"} else None) for policy in policies}
     plans, rejected = [], []
     for mode in modes:
         for policy in (["full"] if mode == "pretrained_eval" else policies):

@@ -21,6 +21,7 @@ def study_confirmation_signature(study: HPOStudy) -> Dict[str, Any]:
             "epochs": final_budget[0],
             "data_fraction": final_budget[1],
             "max_duration_seconds": final_budget[2],
+            **({"optimizer_updates": final_budget[3]} if final_budget[3] is not None else {}),
         },
         **({"cohort_protocol": context["cohort_protocol"]} if "cohort_protocol" in context else {}),
         "metric_protocol": context.get("metric_protocol"),

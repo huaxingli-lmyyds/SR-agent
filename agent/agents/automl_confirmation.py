@@ -14,6 +14,7 @@ from agent.utils.atomic_json import write_json_atomic
 def comparable_candidates(workflow):
     protocol = workflow.protocol
     candidates = {}
+    actions = {r["action"]["action_id"]: r["action"] for r in workflow.state["records"]}
     adapter = SpeakerVerificationTaskAdapter(primary_metric=protocol.primary_metric)
     for record in workflow.state["records"]:
         result = record.get("result", {})
@@ -24,13 +25,20 @@ def comparable_candidates(workflow):
         adapter.validate_metrics(result["metrics"])
         plan = workflow.plans[record["action"]["plan_id"]]
         key = fingerprint({"plan": plan.execution_fingerprint, "parameters": result.get("best_parameters")})
-        previous = candidates.get(key)
-        # Replayed evaluation has the same model; avoid counting it as another trained sample.
-        if previous is None:
-            candidates[key] = record
+        action = record["action"]
+        if action["kind"] == "replay_evaluation":
+            action = actions[action["parent_action_id"]]
+        seed = action.get("seed", plan.training.get("parameters", {}).get("seed"))
+        candidates.setdefault(key, {}).setdefault(seed, record)
     sign = 1 if protocol.metric_mode == "min" else -1
-    return sorted(candidates.values(), key=lambda r: (sign * r["result"]["metrics"][protocol.primary_metric],
-                   r["result"]["cost"].get("gpu_seconds", 0), r["action"]["action_id"]))
+    ranked = []
+    for observations in candidates.values():
+        representative = next(iter(observations.values()))
+        score = mean(r["result"]["metrics"][protocol.primary_metric] for r in observations.values())
+        ranked.append((sign * score, representative))
+    ranked.sort(key=lambda item: (item[0], item[1]["result"]["cost"].get("gpu_seconds", 0),
+                                  item[1]["action"]["action_id"]))
+    return [record for _, record in ranked]
 
 
 def _execute(workflow, action, plan):

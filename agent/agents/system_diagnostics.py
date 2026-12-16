@@ -24,6 +24,23 @@ def diagnose_actions(records):
     return findings
 
 
+def validation_progress(records, metric, mode, window=3):
+    """Report stagnation from search validation only."""
+    samples = [(r["action"]["action_id"], r["result"]["metrics"][metric]) for r in records
+               if r["action"].get("phase", "search") == "search"
+               and r.get("status") == "success" and metric in r.get("result", {}).get("metrics", {})]
+    if len(samples) <= window:
+        return []
+    sign = 1 if mode == "min" else -1
+    best_id, best = min(samples[:-window], key=lambda item: sign * item[1])
+    recent = samples[-window:]
+    if any(sign * value < sign * best for _, value in recent):
+        return []
+    return [{"issue": "validation_plateau", "action_id": recent[-1][0], "metric": metric,
+             "best_action_id": best_id, "best_value": best, "recent": dict(recent),
+             "next_check": "compare a different policy or stop if allowed"}]
+
+
 def explain_findings(findings, request_advice):
     """Only interpretations of recorded findings can enter the coordinator context."""
     prompt = json.dumps({"role": "system_diagnostics_agent", "findings": findings,

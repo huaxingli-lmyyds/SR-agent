@@ -22,7 +22,10 @@ def budget_key(budget: Dict[str, Any]) -> tuple:
         raise ValueError("invalid data fraction")
     if duration is not None and (not is_finite_metric(duration) or duration <= 0):
         raise ValueError("invalid duration budget")
-    return epochs, fraction, duration
+    updates = budget.get("optimizer_updates")
+    if updates is not None and (type(updates) is not int or updates < 1):
+        raise ValueError("invalid optimizer update budget")
+    return epochs, fraction, duration, updates
 
 
 def observation_signature(record: Dict[str, Any]) -> str:
